@@ -46,6 +46,7 @@ use rustfft::FftPlanner;
 
 use crate::interp::{AFTER, BEFORE, Interpolator, Planar};
 use crate::outer::{OuterDecoder, OuterStats};
+use crate::scope::{Echo, Measurements, Scopes};
 
 /// Output samples (two a symbol) worked out at a time.
 const CHUNK: usize = 128;
@@ -91,6 +92,9 @@ const LOST_OVER_RANDOM_DB: f64 = 3.0;
 const LOST_SYMBOLS: u64 = 200_000;
 /// Chunks the AGC settles over before the equaliser starts.
 const WARM_CHUNKS: u32 = 32;
+/// A good RS block within this many symbols keeps the state `Locked` (a
+/// block is 204 bytes: 220 symbols at 256-QAM, 330 at 16-QAM).
+const GOOD_WITHIN: u64 = 20_000;
 /// Symbols kept for the constellation scope.
 const SCOPE_LEN: usize = 4096;
 
@@ -117,19 +121,24 @@ impl Default for DvbcConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DvbcState {
+    /// The symbol rate is being found (see [`DvbcAuto`]).
+    Searching,
     /// The blind equaliser is converging.
     #[default]
     Equalising,
     /// The carrier is locked and decisions are made; the transport stream
     /// may not be locked yet.
     Carrier,
-    /// Transport packets are coming.
+    /// Transport packets are coming: the outer decoder has the sync bytes and
+    /// its RS code has corrected blocks lately (sync bytes alone are found
+    /// at error rates the code cannot undo).
     Locked,
 }
 
 impl DvbcState {
     pub fn name(self) -> &'static str {
         match self {
+            DvbcState::Searching => "finding the symbol rate",
             DvbcState::Equalising => "equalising",
             DvbcState::Carrier => "carrier",
             DvbcState::Locked => "locked",
@@ -281,8 +290,29 @@ pub struct DvbcReceiver {
     /// Constellations not to try in the next search (each failed one is
     /// struck off until all have been).
     struck: Vec<Qam>,
+    /// RS blocks that came out good, at the last look, and the symbol count
+    /// when one last did.
+    good_blocks: u64,
+    good_at: u64,
+    /// The scopes' symbols being gathered, and the last set made.
+    grab: Option<Grab>,
+    scopes: Option<Scopes>,
     status: DvbcStatus,
 }
+
+/// Symbols gathered for one set of scopes.
+#[derive(Default)]
+struct Grab {
+    /// The matched filter's output at the strobes (the equaliser's centre).
+    raw: Vec<Iq>,
+    /// The equaliser's output, before the carrier is taken out.
+    eq: Vec<Iq>,
+    /// The symbols decided on (only once the carrier is in).
+    data: Vec<Iq>,
+}
+
+/// Symbols in a set of scopes.
+const GRAB_LEN: usize = 2000;
 
 impl DvbcReceiver {
     /// A receiver for samples at `fs_in` Hz whose channel sits at
@@ -329,6 +359,10 @@ impl DvbcReceiver {
             scope: Vec::with_capacity(SCOPE_LEN),
             scope_at: 0,
             struck: Vec::new(),
+            good_blocks: 0,
+            good_at: 0,
+            grab: None,
+            scopes: None,
             status: DvbcStatus {
                 symbol_rate: cfg.symbol_rate,
                 ..DvbcStatus::default()
@@ -376,6 +410,40 @@ impl DvbcReceiver {
 
     pub fn eq_centre(&self) -> usize {
         self.cfg.eq_taps - 1 - EQ_PRE
+    }
+
+    pub fn symbol_rate(&self) -> f64 {
+        self.cfg.symbol_rate
+    }
+
+    /// Gather the next symbols for the scopes (a set is ready a third of a
+    /// millisecond later; nothing is gathered unless asked).
+    pub fn request_scopes(&mut self) {
+        if self.grab.is_none() {
+            self.grab = Some(Grab::default());
+        }
+    }
+
+    /// The scopes' last set, if a new one has been made.
+    pub fn take_scopes(&mut self) -> Option<Scopes> {
+        self.scopes.take()
+    }
+
+    /// The channel as the equaliser sees it, while the carrier is in: its
+    /// response is the inverse of the equaliser's, read across the occupied
+    /// band, and its impulse response that transformed back. The "guard" is
+    /// how far after the main path the equaliser reaches (an echo beyond it
+    /// cannot be undone). `None` while the equaliser is still blind.
+    pub fn measure(&self) -> Option<Measurements> {
+        if !matches!(self.mode, Mode::Track { .. }) {
+            return None;
+        }
+        Some(channel_from_taps(
+            &self.eq.taps(),
+            self.eq_centre(),
+            self.cfg.symbol_rate,
+            self.status.mer_db,
+        ))
     }
 
     /// Feed the radio's samples.
@@ -496,7 +564,10 @@ impl DvbcReceiver {
         let n = self.cfg.eq_taps;
         let (xr, xi) = (&self.eq_re[start..start + n], &self.eq_im[start..start + n]);
         let y = self.eq.output(xr, xi);
+        let c = n - 1 - EQ_PRE;
+        let raw = Iq::new(xr[c], xi[c]);
         self.status.symbols += 1;
+        let mut decided = None;
         match &mut self.mode {
             Mode::Cma { count } => {
                 *count += 1;
@@ -533,6 +604,7 @@ impl DvbcReceiver {
                 let mu = if *since < 100_000 { 3e-3 } else { 1e-3 } / n as f32;
                 self.eq.update(err * rot.conj() * mu, xr, xi);
                 self.mer_acc += 2e-4 * (f64::from(err.norm_sqr()) - self.mer_acc);
+                decided = Some(r);
                 if self.scope.len() < SCOPE_LEN {
                     self.scope.push(r);
                 } else {
@@ -557,7 +629,14 @@ impl DvbcReceiver {
                     let mer = (-10.0 * self.mer_acc.max(1e-12).log10()) as f32;
                     self.status.mer_db = mer;
                     self.status.cfo_hz = self.freq / TAU * self.cfg.symbol_rate;
-                    let locked = self.outer.locked();
+                    let o = &self.outer.stats;
+                    let good = o.clean + o.corrected;
+                    if good > self.good_blocks {
+                        self.good_blocks = good;
+                        self.good_at = self.status.symbols;
+                    }
+                    let locked = self.outer.locked()
+                        && self.status.symbols.saturating_sub(self.good_at) < GOOD_WITHIN;
                     self.status.state = if locked {
                         DvbcState::Locked
                     } else {
@@ -584,6 +663,24 @@ impl DvbcReceiver {
                         self.restart();
                     }
                 }
+            }
+        }
+        if let Some(g) = &mut self.grab {
+            g.raw.push(raw);
+            g.eq.push(y);
+            g.data.extend(decided);
+            if g.raw.len() >= GRAB_LEN {
+                let g = self.grab.take().expect("checked");
+                let tracking = matches!(self.mode, Mode::Track { .. });
+                self.scopes = Some(Scopes {
+                    raw: g.raw.clone(),
+                    tps: g.raw,
+                    pilots: g.eq,
+                    data: if tracking { g.data } else { Vec::new() },
+                    dvbc: tracking.then_some(self.qam),
+                    symbol: self.status.symbols,
+                    ..Scopes::default()
+                });
             }
         }
     }
@@ -830,5 +927,397 @@ impl Fse {
             return;
         }
         fse_update(&mut self.wr, &mut self.wi, k, xr, xi)
+    }
+}
+
+/// The channel from an equaliser's taps (`taps` T/2 apart, the main path at
+/// `centre`): it is what the taps undo, so its response is 1/W(f) across the
+/// occupied band, normalised to its mean; its group delay the slope of that
+/// response's phase; its impulse response the response transformed back, from
+/// half a microsecond before the main path to the equaliser's reach after it.
+pub fn channel_from_taps(
+    taps: &[Iq],
+    centre: usize,
+    symbol_rate: f64,
+    mer_db: f32,
+) -> Measurements {
+    use std::f64::consts::TAU;
+    const POINTS: usize = 401;
+    let t2 = 0.5 / symbol_rate; // tap spacing, s
+    // To the Nyquist frequency (Rs/2): in the roll-off beyond it there is
+    // too little signal for 1/W to mean anything (it would show the noise the
+    // equaliser leaves alone there as a peak of gain).
+    let half = symbol_rate / 2.0;
+    // Tap j is applied (centre − j)·T/2 after the strobe's sample: the
+    // filter is Σ w_j·x(t − (centre − j)·T/2)... with later samples at higher
+    // j, so delay d_j = (centre − j)·T/2.
+    let delays: Vec<f64> = (0..taps.len())
+        .map(|j| (centre as f64 - j as f64) * t2)
+        .collect();
+    let freqs: Vec<f64> = (0..POINTS)
+        .map(|k| -half + 2.0 * half * k as f64 / (POINTS - 1) as f64)
+        .collect();
+    let h: Vec<num_complex::Complex<f64>> = freqs
+        .iter()
+        .map(|&f| {
+            let w: num_complex::Complex<f64> = taps
+                .iter()
+                .zip(&delays)
+                .map(|(t, &d)| {
+                    num_complex::Complex::new(f64::from(t.re), f64::from(t.im))
+                        * num_complex::Complex::from_polar(1.0, -TAU * f * d)
+                })
+                .sum();
+            if w.norm() > 1e-6 {
+                w.inv()
+            } else {
+                num_complex::Complex::new(0.0, 0.0)
+            }
+        })
+        .collect();
+    let gain: Vec<f64> = h
+        .iter()
+        .map(|z| 20.0 * z.norm().max(1e-9).log10())
+        .collect();
+    let mean = gain.iter().sum::<f64>() / gain.len() as f64;
+    // Group delay: −dφ/dω, the phase unwrapped along the band.
+    let mut phase: Vec<f64> = h.iter().map(|z| z.arg()).collect();
+    for k in 1..phase.len() {
+        let mut d = phase[k] - phase[k - 1];
+        while d > std::f64::consts::PI {
+            d -= TAU;
+        }
+        while d < -std::f64::consts::PI {
+            d += TAU;
+        }
+        phase[k] = phase[k - 1] + d;
+    }
+    let df = freqs[1] - freqs[0];
+    let gd: Vec<f32> = (0..POINTS)
+        .map(|k| {
+            let (a, b) = (k.saturating_sub(1), (k + 1).min(POINTS - 1));
+            (-(phase[b] - phase[a]) / (TAU * df * (b - a) as f64) * 1e6) as f32
+        })
+        .collect();
+    let gd_mean = gd.iter().sum::<f32>() / gd.len() as f32;
+    // Impulse response: the response over the band, back to time, under a
+    // Hann window (the band's hard edges would ring: sidelobes at −13 dB,
+    // which would read as echoes).
+    let window: Vec<f64> = (0..POINTS)
+        .map(|k| 0.5 - 0.5 * (TAU * k as f64 / (POINTS - 1) as f64).cos())
+        .collect();
+    let reach_us = (centre as f64 * t2) * 1e6;
+    let (t0, t1) = (-0.5, reach_us + 0.5);
+    let steps = 240;
+    let times: Vec<f64> = (0..=steps)
+        .map(|i| t0 + (t1 - t0) * i as f64 / steps as f64)
+        .collect();
+    let amp: Vec<f64> = times
+        .iter()
+        .map(|&t| {
+            let v: num_complex::Complex<f64> = freqs
+                .iter()
+                .zip(&h)
+                .zip(&window)
+                .map(|((&f, z), &wv)| {
+                    z * wv * num_complex::Complex::from_polar(1.0, TAU * f * t * 1e-6)
+                })
+                .sum();
+            v.norm()
+        })
+        .collect();
+    let peak = amp.iter().cloned().fold(1e-12, f64::max);
+    let peak_at = times[amp.iter().position(|&a| a == peak).unwrap_or(0)];
+    let impulse_db: Vec<f32> = amp
+        .iter()
+        .map(|a| (20.0 * (a / peak).max(1e-3).log10()) as f32)
+        .collect();
+    // Echoes: the strongest local peaks away from the main path's own lobe.
+    // The windowed main lobe reaches about 2 symbols either side.
+    let lobe_us = 2.0 / symbol_rate * 1e6;
+    let mut echoes: Vec<Echo> = (1..steps)
+        .filter(|&i| amp[i] > amp[i - 1] && amp[i] >= amp[i + 1])
+        .filter(|&i| (times[i] - peak_at).abs() > lobe_us)
+        .map(|i| Echo {
+            delay_us: (times[i] - peak_at) as f32,
+            db: impulse_db[i],
+        })
+        .filter(|e| e.db > -35.0)
+        .collect();
+    echoes.sort_by(|a, b| b.db.total_cmp(&a.db));
+    echoes.truncate(8);
+    Measurements {
+        freq_mhz: freqs.iter().map(|f| (f / 1e6) as f32).collect(),
+        gain_db: gain.iter().map(|g| (g - mean) as f32).collect(),
+        snr_db: vec![mer_db; POINTS],
+        group_delay_us: gd.iter().map(|g| g - gd_mean).collect(),
+        delay_us: times.iter().map(|t| (t - peak_at) as f32).collect(),
+        impulse_db,
+        echoes,
+        guard_us: (reach_us - peak_at) as f32,
+        mean_snr_db: mer_db,
+    }
+}
+
+// ---- the symbol rate, found ------------------------------------------------
+
+/// What [`estimate_symbol_rate`] found.
+#[derive(Debug, Clone, Copy)]
+pub struct RateEstimate {
+    /// Symbol rate, Bd.
+    pub rate: f64,
+    /// The clock line over the median of its search window: 10 is a clear
+    /// line, a live cable channel gives 50 to 100.
+    pub strength: f64,
+    /// The channel's width 10 dB down from its middle, Hz.
+    pub width: f64,
+}
+
+/// The line weaker than this is not taken for a symbol clock.
+const MIN_LINE: f64 = 10.0;
+
+/// A single carrier's symbol rate, from the samples `x` at `fs` with the
+/// channel centred on 0 Hz: the squared magnitude of a linearly modulated
+/// signal has a line at the symbol rate (from its excess band: weak at α =
+/// 0.15, but clear over a few hundred thousand symbols). The channel is cut
+/// out first (its width read off its spectrum) so a neighbour's line does not
+/// win, and a line folded by a sample rate under twice the width is put back
+/// (the width says which of f and fs − f it is).
+pub fn estimate_symbol_rate(x: &[Iq], fs: f64) -> Option<RateEstimate> {
+    let n = 1usize << (usize::BITS - 1 - x.len().max(2).leading_zeros());
+    if n < 1 << 14 {
+        return None;
+    }
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(n);
+    let ifft = planner.plan_fft_inverse(n);
+    let mean = x[..n].iter().sum::<Iq>() / n as f32;
+    let mut s: Vec<Iq> = x[..n].iter().map(|&v| v - mean).collect();
+    fft.process(&mut s);
+    let bin = fs / n as f64;
+    let freq = |k: usize| if k < n / 2 { k as f64 } else { k as f64 - n as f64 } * bin;
+    // The spectrum in 50 kHz cells, by frequency.
+    let cell = ((50e3 / bin).round() as usize).max(1);
+    let cells = n / cell;
+    let mut psd = vec![0f64; cells];
+    for (k, v) in s.iter().enumerate() {
+        let i = ((freq(k) + fs / 2.0) / bin) as usize / cell;
+        psd[i.min(cells - 1)] += f64::from(v.norm_sqr());
+    }
+    let mid = cells / 2;
+    let around = (1e6 / (cell as f64 * bin)) as usize;
+    let mut middle: Vec<f64> = psd[mid.saturating_sub(around)..(mid + around).min(cells)].to_vec();
+    middle.sort_by(f64::total_cmp);
+    let level = middle[middle.len() / 2];
+    // Out from the middle until three cells running are 10 dB under it.
+    let edge = |dir: isize| -> f64 {
+        let (mut i, mut under) = (mid as isize, 0);
+        while i > 0 && (i as usize) < cells - 1 {
+            i += dir;
+            under = if psd[i as usize] < level * 0.1 {
+                under + 1
+            } else {
+                0
+            };
+            if under == 3 {
+                i -= 2 * dir;
+                break;
+            }
+        }
+        (i as f64 - mid as f64) * cell as f64 * bin
+    };
+    let (lo, hi) = (edge(-1), edge(1));
+    let width = hi - lo;
+    if width < 0.2e6 {
+        return None;
+    }
+    let keep = (width / 2.0 * 1.06).min(0.49 * fs);
+    for (k, v) in s.iter_mut().enumerate() {
+        if freq(k).abs() > keep {
+            *v = Iq::new(0.0, 0.0);
+        }
+    }
+    ifft.process(&mut s);
+    let p = s.iter().map(|v| v.norm_sqr()).sum::<f32>() / n as f32;
+    for v in s.iter_mut() {
+        *v = Iq::new(v.norm_sqr() - p, 0.0);
+    }
+    fft.process(&mut s);
+    // Rates the width allows: the −10 dB width is the rate times about
+    // 1 + 0.6α, more where the edges are soft.
+    let (rmin, rmax) = (0.70 * width, 1.05 * width);
+    let mut cand: Vec<(usize, f64, bool)> = Vec::new();
+    for k in 1..n / 2 {
+        let f = k as f64 * bin;
+        if (rmin..=rmax).contains(&f) {
+            cand.push((k, f, false));
+        } else if (rmin..=rmax).contains(&(fs - f)) {
+            cand.push((k, fs - f, true));
+        }
+    }
+    if cand.len() < 16 {
+        return None;
+    }
+    let mag = |k: usize| f64::from(s[k].norm());
+    let mut mags: Vec<f64> = cand.iter().map(|c| mag(c.0)).collect();
+    let &(k, _, folded) = cand
+        .iter()
+        .max_by(|a, b| mag(a.0).total_cmp(&mag(b.0)))
+        .expect("non-empty");
+    mags.sort_by(f64::total_cmp);
+    let median = mags[mags.len() / 2].max(1e-30);
+    let strength = mag(k) / median;
+    if strength < MIN_LINE {
+        return None;
+    }
+    let (a, b, c) = (mag(k - 1), mag(k), mag(k + 1));
+    let den = a - 2.0 * b + c;
+    let delta = if den.abs() > 0.0 {
+        0.5 * (a - c) / den
+    } else {
+        0.0
+    };
+    let f = (k as f64 + delta.clamp(-0.5, 0.5)) * bin;
+    Some(RateEstimate {
+        rate: if folded { fs - f } else { f },
+        strength,
+        width,
+    })
+}
+
+/// Samples the symbol rate is found from: 2^19 (26 ms at 20 MS/s, 52 at 10).
+const RATE_SAMPLES: usize = 1 << 19;
+/// Acquisitions with a found rate and no packet after which it is found again.
+const RATE_RETRY_ACQ: u32 = 6;
+
+/// The DVB-C receiver with the symbol rate found from the signal when it is
+/// not given: the first samples are kept, the rate read from them
+/// ([`estimate_symbol_rate`]), and the receiver started for it on those same
+/// samples. A rate that never gives a transport stream is looked for again.
+pub struct DvbcAuto {
+    fs_in: f64,
+    offset_hz: f64,
+    /// The rate as given; `None` finds it.
+    given: Option<f64>,
+    qam: Option<Qam>,
+    pending: Vec<Iq>,
+    rx: Option<DvbcReceiver>,
+    last: Option<RateEstimate>,
+    status: DvbcStatus,
+}
+
+impl DvbcAuto {
+    pub fn new(fs_in: f64, offset_hz: f64, symbol_rate: Option<f64>, qam: Option<Qam>) -> DvbcAuto {
+        let mut a = DvbcAuto {
+            fs_in,
+            offset_hz,
+            given: symbol_rate,
+            qam,
+            pending: Vec::new(),
+            rx: None,
+            last: None,
+            status: DvbcStatus {
+                state: DvbcState::Searching,
+                ..DvbcStatus::default()
+            },
+        };
+        if let Some(r) = symbol_rate {
+            a.start(r);
+        }
+        a
+    }
+
+    fn start(&mut self, rate: f64) {
+        self.rx = Some(DvbcReceiver::new(
+            self.fs_in,
+            self.offset_hz,
+            DvbcConfig {
+                symbol_rate: rate,
+                qam: self.qam,
+                ..DvbcConfig::default()
+            },
+        ));
+    }
+
+    /// The rate last found (`None` when it was given or is not found yet).
+    pub fn estimate(&self) -> Option<RateEstimate> {
+        self.last
+    }
+
+    pub fn receiver(&self) -> Option<&DvbcReceiver> {
+        self.rx.as_ref()
+    }
+
+    pub fn push(&mut self, block: &[Iq]) {
+        if let Some(rx) = &mut self.rx {
+            rx.push(block);
+            let s = rx.status();
+            if self.given.is_none()
+                && s.acquisitions >= RATE_RETRY_ACQ
+                && s.outer.packets == 0
+                && s.state != DvbcState::Locked
+            {
+                // Not this rate after all (or the signal has gone): look again.
+                self.rx = None;
+                self.status.acquisitions += s.acquisitions;
+            }
+            return;
+        }
+        self.pending.extend_from_slice(block);
+        if self.pending.len() < RATE_SAMPLES {
+            return;
+        }
+        // The channel to 0 Hz for the estimate (the receiver does its own).
+        let w = -TAU * self.offset_hz / self.fs_in;
+        let x: Vec<Iq> = self.pending[..RATE_SAMPLES]
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| v * Iq::from_polar(1.0, (w * k as f64).rem_euclid(TAU) as f32))
+            .collect();
+        match estimate_symbol_rate(&x, self.fs_in) {
+            Some(e) => {
+                self.last = Some(e);
+                self.start(e.rate);
+                let pending = std::mem::take(&mut self.pending);
+                if let Some(rx) = &mut self.rx {
+                    rx.push(&pending);
+                }
+            }
+            None => {
+                self.last = None;
+                self.pending.drain(..RATE_SAMPLES / 2);
+            }
+        }
+    }
+
+    pub fn status(&self) -> DvbcStatus {
+        match &self.rx {
+            Some(rx) => {
+                let mut s = rx.status();
+                s.acquisitions += self.status.acquisitions;
+                s
+            }
+            None => self.status.clone(),
+        }
+    }
+
+    pub fn take_ts(&mut self, out: &mut Vec<u8>) {
+        if let Some(rx) = &mut self.rx {
+            rx.take_ts(out);
+        }
+    }
+
+    pub fn request_scopes(&mut self) {
+        if let Some(rx) = &mut self.rx {
+            rx.request_scopes();
+        }
+    }
+
+    pub fn take_scopes(&mut self) -> Option<Scopes> {
+        self.rx.as_mut().and_then(|rx| rx.take_scopes())
+    }
+
+    pub fn measure(&self) -> Option<Measurements> {
+        self.rx.as_ref().and_then(|rx| rx.measure())
     }
 }

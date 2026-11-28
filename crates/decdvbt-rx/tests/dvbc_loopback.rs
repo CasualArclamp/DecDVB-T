@@ -245,3 +245,155 @@ fn explore() {
         Some(qam),
     );
 }
+
+/// A cable channel at `rs` with neighbours 8 MHz either side (a loaded cable
+/// band), as a radio at `fs` gives it: made at 20 MS/s and, for a slower
+/// radio, filtered and resampled to its rate (its filter keeps the
+/// neighbours from folding in). C/N `cn` dB.
+fn loaded(rs: f64, fs: f64, qam: Qam, seconds: f64, cn: f64) -> Vec<Iq> {
+    let wide = 20e6;
+    let n = (seconds * wide) as usize;
+    let mut me = DvbcModulator::new(qam, rs, wide, Box::new(TestStream::default()));
+    let mut up = DvbcModulator::new(Qam::Qam256, 6.9e6, wide, Box::new(TestStream::default()));
+    let mut down = DvbcModulator::new(Qam::Qam256, 6.9e6, wide, Box::new(TestStream::default()));
+    let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+    me.generate(n, &mut a);
+    up.generate(n, &mut b);
+    down.generate(n, &mut c);
+    let w = std::f64::consts::TAU * 8e6 / wide;
+    let mixed: Vec<Iq> = (0..n)
+        .map(|k| {
+            let p = (w * k as f64) as f32;
+            a[k] + b[k] * Iq::from_polar(1.0, p) + c[k] * Iq::from_polar(1.0, -p)
+        })
+        .collect();
+    let at_fs = if (fs - wide).abs() < 1.0 {
+        mixed
+    } else {
+        let mut r = decdvbt_dsp::Resampler::for_rates(wide, fs, 0.9 * fs).expect("resampler");
+        let mut o = Vec::new();
+        r.process(&mixed, &mut o);
+        o
+    };
+    let ch = Channel {
+        cn_db: Some(cn),
+        seed: 11,
+        ..Channel::default()
+    };
+    let mut out = Vec::new();
+    RadioSim::new(&ch, fs, 1.0, rs).process(&at_fs, &mut out);
+    out
+}
+
+#[test]
+fn the_symbol_rate_is_found_next_to_neighbours() {
+    use decdvbt_rx::dvbc::estimate_symbol_rate;
+    for fs in [10e6, 20e6] {
+        for rs in [6.9e6, 6.875e6, 6.111e6] {
+            let x = loaded(rs, fs, Qam::Qam64, 0.06, 30.0);
+            let e = estimate_symbol_rate(&x, fs).expect("a rate");
+            eprintln!(
+                "{:.0} MS/s, {:.3} MBd: found {:.1} Bd, line {:.0}x, width {:.2} MHz",
+                fs / 1e6,
+                rs / 1e6,
+                e.rate,
+                e.strength,
+                e.width / 1e6
+            );
+            assert!((e.rate - rs).abs() < 100.0, "{} for {rs}", e.rate);
+        }
+    }
+    // Noise has no clock.
+    let mut noise = Vec::new();
+    let ch = Channel {
+        cn_db: Some(0.0),
+        seed: 3,
+        ..Channel::default()
+    };
+    RadioSim::new(&ch, 10e6, 1e-6, 1e6).process(&vec![Iq::new(0.0, 0.0); 600_000], &mut noise);
+    assert!(estimate_symbol_rate(&noise, 10e6).is_none());
+}
+
+#[test]
+fn the_receiver_finds_the_rate_and_decodes() {
+    use decdvbt_rx::dvbc::DvbcAuto;
+    let fs = 10e6;
+    let x = loaded(6.875e6, fs, Qam::Qam64, 0.12, 32.0);
+    let mut rx = DvbcAuto::new(fs, 0.0, None, None);
+    let mut ts = Vec::new();
+    for b in x.chunks(65_536) {
+        rx.push(b);
+        rx.take_ts(&mut ts);
+    }
+    let s = rx.status();
+    let good = ts
+        .as_chunks::<TS_LEN>()
+        .0
+        .iter()
+        .filter(|p| check_test_payload(p.as_slice()).is_some())
+        .count();
+    eprintln!(
+        "auto: {:?} {:?} {:.1} Bd, MER {:.1}, good {good}",
+        s.state,
+        s.qam,
+        rx.estimate().map_or(0.0, |e| e.rate),
+        s.mer_db
+    );
+    assert_eq!(s.state, DvbcState::Locked);
+    assert_eq!(s.qam, Some(Qam::Qam64));
+    assert!(good > 1000);
+}
+
+#[test]
+fn the_scopes_and_the_channel_come_from_the_equaliser() {
+    let fs = 10e6;
+    let ch = Channel {
+        paths: cable(),
+        cn_db: Some(36.0),
+        seed: 4,
+        ..Channel::default()
+    };
+    let rs = 6.9e6;
+    let mut m = DvbcModulator::new(Qam::Qam64, rs, fs, Box::new(TestStream::default()));
+    let mut prop = ChannelSim::new(&ch, fs, 1.0);
+    let mut radio = RadioSim::new(&ch, fs, prop.carrier_power(), rs);
+    let mut rx = DvbcReceiver::new(
+        fs,
+        0.0,
+        DvbcConfig {
+            qam: Some(Qam::Qam64),
+            ..DvbcConfig::default()
+        },
+    );
+    let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+    let mut scopes = None;
+    for _ in 0..16 {
+        a.clear();
+        b.clear();
+        c.clear();
+        m.generate(65_536, &mut a);
+        prop.process(&a, &mut b);
+        radio.process(&b, &mut c);
+        rx.request_scopes();
+        rx.push(&c);
+        scopes = rx.take_scopes().or(scopes);
+    }
+    let s = scopes.expect("scopes");
+    assert_eq!(s.dvbc, Some(Qam::Qam64));
+    assert!(s.data.len() > 1000 && s.tps.len() == s.data.len());
+    let m = rx.measure().expect("measurements");
+    // The 0.35 µs echo at −14 dB and the 1.1 µs one at −22.
+    eprintln!("echoes: {:?}", m.echoes);
+    let near = |d: f32, db: f32| {
+        m.echoes
+            .iter()
+            .any(|e| (e.delay_us - d).abs() < 0.08 && (e.db - db).abs() < 3.0)
+    };
+    assert!(near(0.35, -14.0) && near(1.1, -22.0));
+    let ripple = m.gain_db.iter().cloned().fold(f32::MIN, f32::max)
+        - m.gain_db.iter().cloned().fold(f32::MAX, f32::min);
+    assert!(
+        ripple > 2.0,
+        "an echo at −14 dB ripples the response: {ripple}"
+    );
+}

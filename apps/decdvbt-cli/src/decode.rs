@@ -82,9 +82,9 @@ pub struct DecodeArgs {
     #[arg(long)]
     dvbc: bool,
     /// DVB-C symbol rate, MBd (the NIT's cable delivery descriptor says it;
-    /// 6.9 is the usual one).
-    #[arg(long, default_value_t = 6.9)]
-    symbol_rate: f64,
+    /// 6.9 is the usual one). Found from the signal if not given.
+    #[arg(long)]
+    symbol_rate: Option<f64>,
     /// DVB-C constellation: 16, 32, 64, 128 or 256 (QAM); found if not given.
     #[arg(long)]
     qam: Option<String>,
@@ -181,7 +181,7 @@ fn run_dvbc(
     mut dump: Option<CarouselDump>,
 ) -> Result<()> {
     use decdvbt_core::dvbc::Qam;
-    use decdvbt_rx::dvbc::{DvbcConfig, DvbcReceiver};
+    use decdvbt_rx::dvbc::DvbcAuto;
     let qam = match &a.qam {
         Some(q) => {
             Some(Qam::parse(q).with_context(|| format!("--qam {q}: 16, 32, 64, 128 or 256"))?)
@@ -189,15 +189,7 @@ fn run_dvbc(
         None => None,
     };
     let fs = src.sample_rate();
-    let mut rx = DvbcReceiver::new(
-        fs,
-        offset,
-        DvbcConfig {
-            symbol_rate: a.symbol_rate * 1e6,
-            qam,
-            ..DvbcConfig::default()
-        },
-    );
+    let mut rx = DvbcAuto::new(fs, offset, a.symbol_rate.map(|r| r * 1e6), qam);
     let mut analyser = TsAnalyser::new();
     let (mut abs, mut block, mut ts) = (0u64, Vec::new(), Vec::new());
     let (t0, mut in_rx, mut next_report) = (Instant::now(), Duration::ZERO, 1.0);
@@ -275,9 +267,14 @@ fn run_dvbc(
         pct(p.outer)
     );
     println!(
-        "DVB-C {} at {:.4} MBd: {}, {} acquisition(s), MER {:.1} dB, carrier {:+.0} Hz, clock {:+.1} ppm",
+        "DVB-C {} at {:.4} MBd{}: {}, {} acquisition(s), MER {:.1} dB, carrier {:+.0} Hz, clock {:+.1} ppm",
         st.qam.map_or("?", |q| q.name()),
         st.symbol_rate / 1e6,
+        rx.estimate().map_or(String::new(), |e| format!(
+            " (found: clock line {:.0}x, {:.2} MHz wide)",
+            e.strength,
+            e.width / 1e6
+        )),
         st.state.name(),
         st.acquisitions,
         st.mer_db,
@@ -371,7 +368,11 @@ pub fn run(a: DecodeArgs) -> Result<()> {
             lna: a.lna,
             vga: a.vga,
         }),
-        source::Tuning { freq_hz, bandwidth },
+        source::Tuning {
+            freq_hz,
+            bandwidth,
+            rate_msps: a.dvbc.then_some(20.0),
+        },
         &a.radio,
     )?;
     let fs = src.sample_rate();

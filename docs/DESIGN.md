@@ -313,6 +313,51 @@ with the ADC level) and `hackrf_record` (a cs8 capture at any centre, gains,
 rate and baseband filter, with dropped buffers counted); `decdvbt-rx` example
 `dvbc_file` (the receiver over a capture, the scope symbols and taps dumped).
 
-Not yet: the engine and the GUI (scopes, band scan, cable channel raster),
-finding the symbol rate blind, spectral inversion, reading the cable delivery
-descriptor (0x44) from the NIT, the transmitter app.
+**Engine and GUI (2026-11-28).**
+
+- **The cable raster** is a channel plan, `Plan::Cable` (`--country cable`,
+  "Cable (DVB-C)" in the GUI's country box): 8 MHz from 114 to 858 MHz,
+  channel n at 106 + 8·n MHz; S21–S41 (306–466) and C21–C69 (474–858) named,
+  the slots under 306 MHz by their frequency ("162"). Picking it is what puts
+  the receiver on cable; the band scan, the channel box and `scan` follow the
+  plan. The terrestrial plans' learnt channel offsets and the automatic
+  centring are left out on cable (its channels sit exactly on the raster and
+  touch: no block edge to find; and its channel numbers are not theirs).
+- **The symbol rate is found** (`dvbc::estimate_symbol_rate`, `DvbcAuto`):
+  the channel cut out at its −10 dB width, the clock line of |x|² looked for
+  between 0.70 and 1.05 of that width (folded back where the radio's rate is
+  under twice it), parabolic to a few baud; 2^19 samples. On the live feed
+  every DVB-C channel's rate came out right (6.900, 6.875, 6.111 MBd; the
+  line 40 to 190 times its window's median), and EuroDOCSIS's 6.952. A rate
+  that gives no packets in six acquisitions is looked for again.
+- **The engine** has `Command::Cable(Option<CableAsk>)` (rate and QAM, each
+  found when `None`); `Decode` then runs `DvbcAuto` instead of the
+  `AutoReceiver`, and `DecoderUpdate::dvbc` carries its status. The DVB-T
+  sounder rests on cable.
+- **Scopes**: the matched filter's symbols before the equaliser, the
+  equaliser's output before the carrier is taken out, and the symbols decided
+  on with the constellation's points (`Scopes::dvbc`; the error maps take the
+  square ones). **The channel plots** come from the equaliser's taps
+  (`channel_from_taps`): the response is 1/W(f) to ±Rs/2 (in the roll-off
+  beyond, 1/W is noise), its group delay, and the impulse response under a
+  Hann window (the band's hard edges ring at −13 dB otherwise), with the
+  strongest echoes and the equaliser's reach as the "guard".
+- **The card**: DVB-C, the QAM, the rate (found or set), the receiver's state,
+  carrier and clock offsets, the RS figures, and the MER as the C/N.
+- `Locked` means the RS code has corrected blocks in the last 20 000 symbols,
+  not only that the sync bytes are there (they are found at error rates the
+  code cannot undo: 256-QAM on the live feed read "locked" with every block
+  lost).
+- **20 MS/s on cable** for a HackRF (the GUI switches to it with the cable
+  plan, `decode --dvbc` and `scan --country cable` use it): at 10 MS/s its
+  filter cuts a 6.9 MBd channel's edges, the equaliser lifts them with the
+  noise, and S29 lost 53 % of its RS blocks against 4 % at 20 MS/s.
+- **The band scan** pauses the cable receiver (it would start again on every
+  channel, the rate found anew each time, and take the time the scan's
+  spectrum rows need: 2 s a channel instead of 1). The strip names every
+  slot that fits ("S21", "C34", "162").
+
+Not yet: finding the symbol rate for a channel wider than 8 MHz or narrower
+than 0.2 MHz, spectral inversion, reading the cable delivery descriptor
+(0x44) from the NIT, the transmitter app, the cost of the 20 MS/s front
+(the DDC's filter and the DC blocker, ~20 % of a core: a half-band first).

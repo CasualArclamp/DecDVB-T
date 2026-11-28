@@ -51,8 +51,9 @@ enum Command {
     /// One channel's centre frequency ("C34", "34"), or the channel holding a
     /// frequency in MHz ("578").
     Channel { which: String },
-    /// Step the radio over the UK channels and report each one's level and
-    /// whether it looks like a DVB-T/T2 block.
+    /// Step the radio over the channels of the plan (`--country eu|uk|au|cable`)
+    /// and report each one's level and whether it looks like a DVB-T/T2 (or,
+    /// on cable, a DVB-C) block.
     Scan {
         #[arg(long, default_value_t = 24)]
         lna: u16,
@@ -304,8 +305,14 @@ fn scan(
     classify: f64,
 ) -> Result<()> {
     let first = all_channels().next().unwrap();
-    let (src, drops) = live(first, 10.0, lna, vga, amp, radio)?;
+    // On cable: 20 MS/s (at 10 the HackRF's filter cuts a 6.9 MBd channel's
+    // edges) and the cable receiver for --classify.
+    let cable = decdvbt_core::channel::plan().is_cable();
+    let (src, drops) = live(first, if cable { 20.0 } else { 10.0 }, lna, vga, amp, radio)?;
     let rx = Rx::start(src, RxOptions::default(), drops);
+    if cable {
+        rx.send(RxCommand::Cable(Some(decdvbt_engine::CableAsk::default())));
+    }
     println!("chan   MHz     inband   ripple  shoulder  over floor");
     let mut looks = Vec::new();
     for n in all_channels() {
@@ -370,6 +377,29 @@ fn classify_channel(rx: &Rx, n: u8, seconds: f64) -> String {
     while t0.elapsed().as_secs_f64() < seconds {
         std::thread::sleep(Duration::from_millis(200));
         let u = rx.take_decoder();
+        if let Some(c) = &u.dvbc {
+            use decdvbt_rx::dvbc::DvbcState;
+            if c.state == DvbcState::Locked {
+                verdict = format!(
+                    "DVB-C {} {:.4} MBd, MER {:.1} dB, RS {} of {} blocks lost",
+                    c.qam.map_or("?", |q| q.name()),
+                    c.symbol_rate / 1e6,
+                    c.mer_db,
+                    c.outer.uncorrectable,
+                    c.outer.blocks
+                );
+                break;
+            }
+            if c.symbol_rate > 0.0 {
+                verdict = format!(
+                    "DVB-C? {:.4} MBd carrier, no lock in {seconds:.0} s{}",
+                    c.symbol_rate / 1e6,
+                    c.qam
+                        .map_or(String::new(), |q| format!(" (best guess {})", q.name()))
+                );
+            }
+            continue;
+        }
         match u.standard {
             Standard::Dvbt2 => {
                 if let Some(t2) = &u.t2
