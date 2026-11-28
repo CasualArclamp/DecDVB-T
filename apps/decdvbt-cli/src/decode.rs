@@ -78,6 +78,16 @@ pub struct DecodeArgs {
     /// application) to the folder DIR: `--carousel 4416 out/rb`.
     #[arg(long, num_args = 2, value_names = ["SID", "DIR"])]
     carousel: Vec<String>,
+    /// The signal is DVB-C (cable, EN 300 429), not DVB-T/T2.
+    #[arg(long)]
+    dvbc: bool,
+    /// DVB-C symbol rate, MBd (the NIT's cable delivery descriptor says it;
+    /// 6.9 is the usual one).
+    #[arg(long, default_value_t = 6.9)]
+    symbol_rate: f64,
+    /// DVB-C constellation: 16, 32, 64, 128 or 256 (QAM); found if not given.
+    #[arg(long)]
+    qam: Option<String>,
 }
 
 /// `--carousel`: the service's carousel, made once its PMT is in.
@@ -160,6 +170,143 @@ impl CarouselDump {
         }
         Ok(())
     }
+}
+
+/// The DVB-C receiver over the source.
+fn run_dvbc(
+    a: &DecodeArgs,
+    src: &mut dyn decdvbt_io::IqSource,
+    offset: f64,
+    mut out: Option<std::io::BufWriter<std::fs::File>>,
+    mut dump: Option<CarouselDump>,
+) -> Result<()> {
+    use decdvbt_core::dvbc::Qam;
+    use decdvbt_rx::dvbc::{DvbcConfig, DvbcReceiver};
+    let qam = match &a.qam {
+        Some(q) => {
+            Some(Qam::parse(q).with_context(|| format!("--qam {q}: 16, 32, 64, 128 or 256"))?)
+        }
+        None => None,
+    };
+    let fs = src.sample_rate();
+    let mut rx = DvbcReceiver::new(
+        fs,
+        offset,
+        DvbcConfig {
+            symbol_rate: a.symbol_rate * 1e6,
+            qam,
+            ..DvbcConfig::default()
+        },
+    );
+    let mut analyser = TsAnalyser::new();
+    let (mut abs, mut block, mut ts) = (0u64, Vec::new(), Vec::new());
+    let (t0, mut in_rx, mut next_report) = (Instant::now(), Duration::ZERO, 1.0);
+    let mut packets_out = 0u64;
+    let mut handle = |ts: &[u8], analyser: &mut TsAnalyser, packets_out: &mut u64| -> Result<()> {
+        for p in ts.as_chunks::<TS_LEN>().0 {
+            if a.drop_errors && p[1] & 0x80 != 0 {
+                continue;
+            }
+            analyser.packet(p);
+            if let Some(d) = dump.as_mut() {
+                d.packet(analyser, p);
+            }
+            if let Some(w) = out.as_mut() {
+                w.write_all(p)?;
+            }
+            *packets_out += 1;
+        }
+        Ok(())
+    };
+    while (abs as f64) < a.seconds * fs {
+        if src.read(&mut block)? == 0 {
+            break;
+        }
+        let t = Instant::now();
+        rx.push(&block);
+        in_rx += t.elapsed();
+        abs += block.len() as u64;
+        ts.clear();
+        rx.take_ts(&mut ts);
+        handle(&ts, &mut analyser, &mut packets_out)?;
+        let secs = abs as f64 / fs;
+        analyser.tick(block.len() as f64 / fs);
+        if a.progress && secs >= next_report {
+            next_report += 1.0;
+            let st = rx.status();
+            println!(
+                "{secs:5.1} s: DVB-C {}, {}, MER {:.1} dB, RS {} clean / {} fixed / {} lost, {} packets",
+                st.state.name(),
+                st.qam.map_or("?", |q| q.name()),
+                st.mer_db,
+                st.outer.clean,
+                st.outer.corrected,
+                st.outer.uncorrectable,
+                packets_out
+            );
+        }
+    }
+    drop(handle);
+    if let Some(mut w) = out {
+        w.flush()?;
+    }
+    if let Some(d) = &dump {
+        d.finish()?;
+    }
+    let signal_s = abs as f64 / fs;
+    let took = t0.elapsed().as_secs_f64();
+    println!(
+        "{signal_s:.1} s of signal in {took:.2} s ({:.1} % of real time); \
+         the receiver alone {:.0} ms ({:.1} % of real time)",
+        100.0 * took / signal_s,
+        in_rx.as_secs_f64() * 1e3,
+        100.0 * in_rx.as_secs_f64() / signal_s
+    );
+    let st = rx.status();
+    let p = &st.profile;
+    let pct = |d: Duration| 100.0 * d.as_secs_f64() / signal_s;
+    println!(
+        "where the time went (% of real time, one core): front {:.1}, interpolate {:.1}, \
+         matched filter {:.1}, equalise and decide {:.1}, outer {:.1}",
+        pct(p.front),
+        pct(p.interp),
+        pct(p.mf),
+        pct(p.symbols),
+        pct(p.outer)
+    );
+    println!(
+        "DVB-C {} at {:.4} MBd: {}, {} acquisition(s), MER {:.1} dB, carrier {:+.0} Hz, clock {:+.1} ppm",
+        st.qam.map_or("?", |q| q.name()),
+        st.symbol_rate / 1e6,
+        st.state.name(),
+        st.acquisitions,
+        st.mer_db,
+        st.cfo_hz,
+        st.sco_ppm
+    );
+    let o = &st.outer;
+    println!(
+        "Reed-Solomon: {} blocks, {} clean, {} corrected ({} bytes), {} uncorrectable, \
+         {} loss(es) of sync; error rate into the code {:.2e}",
+        o.blocks,
+        o.clean,
+        o.corrected,
+        o.bytes_fixed,
+        o.uncorrectable,
+        o.losses,
+        o.pre_rs_ber()
+    );
+    println!(
+        "{packets_out} transport packets{}",
+        a.output
+            .as_ref()
+            .map_or(String::new(), |p| format!(" written to {}", p.display()))
+    );
+    summarise(&analyser);
+    if a.guide > 0 {
+        guide(&analyser, a.guide);
+    }
+    Ok(())
 }
 
 /// A transport stream file: the analyser (and carousel) over it.
@@ -250,11 +397,11 @@ pub fn run(a: DecodeArgs) -> Result<()> {
         None => None,
     };
 
-    let mut rx = AutoReceiver::with_bandwidth(
-        fs,
-        a.offset + channel_centre.map_or(0.0, |c| c - centre),
-        bandwidth,
-    );
+    let offset = a.offset + channel_centre.map_or(0.0, |c| c - centre);
+    if a.dvbc {
+        return run_dvbc(&a, src.as_mut(), offset, out, dump);
+    }
+    let mut rx = AutoReceiver::with_bandwidth(fs, offset, bandwidth);
     rx.set_plp(a.plp);
     rx.set_realtime(src.is_live());
     let mut analyser = TsAnalyser::new();

@@ -232,3 +232,51 @@ Added end to end (modulator, transmitter, receiver, both apps). The decisions:
   0–25 dB over the floor, trails (points 12 dB over the floor, fading over 10 or
   60 s); echoes 16 dB over the floor beyond ±15 Hz and 0.4 km, lettered on the map
   and listed with range, Doppler and bistatic speed.
+
+## 10. DVB-C (2026-11-28)
+
+Cable (EN 300 429): one QAM carrier, no inner code. The outer chain (energy
+dispersal, RS(204,188), the I = 12 byte interleaver) is DVB-T's, so
+`decdvbt-fec::outer`, the modulator's `OuterEncoder` and the receiver's
+`OuterDecoder` are used as they are. New:
+
+- **`decdvbt-core::dvbc`**: the five constellations (16 to 256) with their bit
+  labels, quadrant 1 tabulated (32, 128) or Gray per axis with the axes' bits
+  interleaved (16, 64, 256; figure 8's 256-QAM sub-quadrants are that pattern),
+  the other quadrants turned by π/2 (table 1); a grid-table slicer; the
+  differential coding of I_k Q_k (§8) as quadrant arithmetic, checked against
+  the Boolean expressions; the RRC pulse at α = 0.15.
+- **`decdvbt-mod::dvbc`**: the modulator, the pulse evaluated at each output
+  sample's time from a fine table, so any output rate with no resampler.
+  `decdvbt modulate --dvbc 256 --symbol-rate 6.9` (C/N then against the symbol
+  rate, Es/N0); `sim::generate_dvbc`.
+- **`decdvbt-rx::dvbc`**: the receiver. Front (DDC only when the radio is
+  faster than two samples a symbol), the Kaiser-sinc interpolator to 2 samples a
+  symbol, matched filter, AGC, Gardner timing (a slow loop: at α = 0.15 the
+  detector is weak and noisy), a T/2 equaliser (32 taps, 8 of them pre-cursor:
+  echoes to ~1.6 µs at 6.9 MBd), blind (CMA, a coarse-to-fine step) and then
+  decision-directed; carrier from the fourth power (a line at 4·Δf for any QAM;
+  windowed phases refine it), the constellation chosen by MER margin over what
+  each needs; a decision-directed PLL. No lock or no transport stream sends it
+  back to the blind equaliser (a failed constellation is struck off the next
+  search). `decdvbt decode --dvbc [--symbol-rate 6.9] [--qam 256]`.
+
+What was learnt tuning it on the loopback tests (`crates/decdvbt-rx/tests/
+dvbc_loopback.rs`: every constellation blind through a cable echo profile,
+64-QAM at 20 MS/s with a neighbour channel):
+
+- The equaliser must not start before the AGC has settled: the matched filter
+  starts on zeros, the AGC then over-amplifies, and the CMA's coarse step bends
+  the taps so far that 256-QAM came out at 21 dB instead of 27 and the
+  decision-directed stage could not recover.
+- The loops are wide while the blind equaliser converges and narrow once
+  decisions are made; wide Gardner and PLL loops capped 256-QAM's MER at 24 dB.
+
+CPU (Ryzen, release, 256-QAM 6.9 MBd at 10 MS/s): ~50 % of a core, of which the
+symbol loop (equaliser, carrier, decisions) ~28, interpolator ~8, matched filter
+~7, outer ~5. The equaliser runs planar with an AVX2/FMA build chosen at run
+time; the rest of the symbol loop is the serial decision→PLL→next-symbol chain.
+
+Not yet: the engine and the GUI (scopes, band scan, cable channel raster),
+finding the symbol rate blind, spectral inversion, reading the cable delivery
+descriptor (0x44) from the NIT, the transmitter app.

@@ -11,7 +11,9 @@ use decdvbt_core::channel::{centre_hz, channel_label, parse_channel};
 use decdvbt_core::dvbt::{Bandwidth, Mode};
 use decdvbt_io::IqFileWriter;
 use decdvbt_mod::channel::{Channel, Impulse, PROFILES, Path as ChannelPath, profile};
-use decdvbt_mod::sim::{SimOptions, T2SimOptions, generate, generate_t2, symbols_for};
+use decdvbt_mod::sim::{
+    DvbcSimOptions, SimOptions, T2SimOptions, generate, generate_dvbc, generate_t2, symbols_for,
+};
 use decdvbt_mod::t2::{T2Config, T2Modulator};
 
 #[derive(clap::Args)]
@@ -30,6 +32,14 @@ pub struct ModulateArgs {
     /// is `uk`) or 8k-1/16-pp4-16qam-1/2-1.7mhz.
     #[arg(long)]
     t2: Option<String>,
+    /// Make a DVB-C signal instead (EN 300 429) of this constellation: 16,
+    /// 32, 64, 128 or 256 (QAM), at `--symbol-rate`. C/N is then against
+    /// the symbol rate (Es/N0).
+    #[arg(long, conflicts_with = "t2")]
+    dvbc: Option<String>,
+    /// DVB-C symbol rate, MBd.
+    #[arg(long, default_value_t = 6.9)]
+    symbol_rate: f64,
     /// Seconds of signal.
     #[arg(long, default_value_t = 3.0)]
     seconds: f64,
@@ -183,6 +193,9 @@ fn channel_of(a: &ModulateArgs) -> Result<Channel> {
 pub fn run(a: ModulateArgs) -> Result<()> {
     if a.t2.is_some() {
         return run_t2(a);
+    }
+    if a.dvbc.is_some() {
+        return run_dvbc(a);
     }
     let mode = Mode::parse(&a.mode).map_err(anyhow::Error::msg)?;
     let (label, _) = centre_of(&a)?;
@@ -369,6 +382,99 @@ fn run_t2(a: ModulateArgs) -> Result<()> {
         s.gain,
         s.clipped,
         100.0 * s.clipped as f64 / s.samples.max(1) as f64,
+    );
+    if s.clipped > 0 {
+        eprintln!("warning: {} samples clipped: lower --level", s.clipped);
+    }
+    Ok(())
+}
+
+/// A DVB-C test signal.
+fn run_dvbc(a: ModulateArgs) -> Result<()> {
+    let spec = a.dvbc.clone().expect("checked by the caller");
+    let qam = decdvbt_core::dvbc::Qam::parse(&spec)
+        .with_context(|| format!("--dvbc {spec}: 16, 32, 64, 128 or 256"))?;
+    let rs = a.symbol_rate * 1e6;
+    anyhow::ensure!(rs > 0.0, "--symbol-rate must be positive");
+    let (label, _) = centre_of(&a)?;
+    let out_rate = match a.rate {
+        Some(r) if r > 0.0 => r * 1e6,
+        _ => 10e6,
+    };
+    anyhow::ensure!(
+        out_rate > rs * (1.0 + decdvbt_core::dvbc::ROLL_OFF),
+        "{:.3} MS/s does not hold {:.3} MBd ({:.2} MHz wide)",
+        out_rate / 1e6,
+        a.symbol_rate,
+        rs * (1.0 + decdvbt_core::dvbc::ROLL_OFF) / 1e6
+    );
+    let ch = channel_of(&a)?;
+    let fmt_name = a
+        .format
+        .clone()
+        .or_else(|| {
+            a.out
+                .as_deref()
+                .and_then(|p| p.extension())
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "cs8".into());
+    let fmt = match fmt_name.as_str() {
+        "cs8" => SampleFormat::Cs8,
+        "cs16" => SampleFormat::Cs16,
+        "cf32" => SampleFormat::Cf32,
+        o => bail!("format {o}: use cs8, cs16 or cf32"),
+    };
+    let out = a.out.clone().unwrap_or_else(|| {
+        let mut tags = String::new();
+        if let Some(cn) = a.cn {
+            tags += &format!("_cn{cn:.0}");
+        }
+        PathBuf::from(format!(
+            "captures/sim_dvbc_{}qam_{}_{label}_{}Msps{tags}.{fmt_name}",
+            qam.points(),
+            rate_text(rs),
+            rate_text(out_rate)
+        ))
+    });
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    println!(
+        "DVB-C {} at {:.4} MBd: {:.3} Mbit/s, {:.2} MHz wide, Es/N0 needed {:.0} dB",
+        qam.name(),
+        a.symbol_rate,
+        qam.useful_bitrate(rs) / 1e6,
+        rs * (1.0 + decdvbt_core::dvbc::ROLL_OFF) / 1e6,
+        qam.required_es_n0_db()
+    );
+    if !ch.is_clean() {
+        println!("channel: {ch:?}");
+    }
+    let opts = DvbcSimOptions {
+        qam,
+        symbol_rate: rs,
+        ts_file: a.ts,
+        seconds: a.seconds,
+        out_rate_hz: out_rate,
+        level_dbfs: a.level,
+        channel: ch,
+    };
+    let mut w = IqFileWriter::create(&out, fmt)?;
+    let t0 = Instant::now();
+    let s = generate_dvbc(&opts, |block| w.write(block).map_err(|e| e.to_string()))
+        .map_err(anyhow::Error::msg)?;
+    w.finish()?;
+    println!(
+        "{}: {:.2} s at {:.3} MS/s, {} samples, level {:.1} dBFS, clipped {} ({:.4} %), made in {:.1} s",
+        out.display(),
+        s.samples as f64 / s.out_rate_hz,
+        s.out_rate_hz / 1e6,
+        s.samples,
+        a.level,
+        s.clipped,
+        100.0 * s.clipped as f64 / s.samples.max(1) as f64,
+        t0.elapsed().as_secs_f64(),
     );
     if s.clipped > 0 {
         eprintln!("warning: {} samples clipped: lower --level", s.clipped);

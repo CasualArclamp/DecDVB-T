@@ -13,10 +13,12 @@
 //! - [`rng`]: the seeded generator the channel uses.
 //! - [`sim`]: a whole test signal: modulator, channel, resampler, level.
 //! - [`t2`]: the DVB-T2 modulator.
+//! - [`dvbc`]: the DVB-C modulator (single carrier QAM, EN 300 429).
 //!
 //! Hierarchical modulation is not supported yet.
 
 pub mod channel;
+pub mod dvbc;
 pub mod inner;
 pub mod modulator;
 pub mod outer;
