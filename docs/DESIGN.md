@@ -357,7 +357,44 @@ rate and baseband filter, with dropped buffers counted); `decdvbt-rx` example
   spectrum rows need: 2 s a channel instead of 1). The strip names every
   slot that fits ("S21", "C34", "162").
 
-Not yet: finding the symbol rate for a channel wider than 8 MHz or narrower
-than 0.2 MHz, spectral inversion, reading the cable delivery descriptor
-(0x44) from the NIT, the transmitter app, the cost of the 20 MS/s front
-(the DDC's filter and the DC blocker, ~20 % of a core: a half-band first).
+**The open points, done (2026-11-29).**
+
+- **Spectral inversion**: a mirrored spectrum (I and Q swapped) gives the
+  conjugate constellation, on which timing, the blind equaliser and the
+  carrier all work and the grid looks clean; only the labels are mirrored,
+  so no sync byte comes. When the carrier is clean and no RS block has ever
+  been good, the receiver tries the other spectrum after 300 000 symbols (2 M
+  otherwise), before it strikes the constellation off (`DvbcStatus::inverted`,
+  "spectrum inverted" on the card and in `decode`). On the live feed the
+  EuroDOCSIS downstream at 162 MHz is sent mirrored: it now locks (64-QAM
+  6.952 MBd, PID 0x1FFE: DOCSIS MAC frames, not decoded further).
+- **The cable delivery descriptor (0x44)** is read from the NIT
+  (`psi::CableDelivery`: centre and symbol rate in BCD, the constellation,
+  FEC outer/inner). The live network's NIT (Axing) lists every multiplex with
+  what the receiver had found on its own (370 MHz 64-QAM 6.875 MBd, 402 MHz
+  6.111, 338 MHz 256-QAM 6.9, …). `decode` prints the list (by frequency,
+  forty at most), the TS analyser shows it, and the GUI keeps what every NIT
+  says: tuning a cable channel it describes, with rate and QAM on auto, gives
+  the receiver its values (no search); a hint that does not lock in six tries
+  is dropped. It is chosen once a tuning, so a NIT arriving on the channel in
+  hand does not restart the receiver.
+- **The front at 20 MS/s**: a half-band decimator (`decdvbt_dsp::halfband`,
+  23 taps not zero, 68 dB where it would fold) to 10 MS/s where that still
+  holds the channel, and the DC offset taken out as a block's mean (smoothed
+  over blocks) instead of a per-sample filter: 21.6 → 8.2 % of a core on the
+  370 MHz capture, the whole receiver 82 → 67 %, MER and RS figures the same.
+- **The symbol rate's search** takes its level from the spectrum's smoothed
+  peak near the middle (a median over a fixed ±1 MHz was the noise's for a
+  narrow channel): 0.5 to 6.952 MBd are found at 2, 10 and 20 MS/s (tests at
+  0.5, 1.74, 3.48, 6.111, 6.875, 6.9; live 6.111 to 6.952).
+- **The transmitter sends DVB-C** (`TxConfig::dvbc`, the TX app's Standard
+  box, `decdvbt-tx --dvbc 256 --symbol-rate 6.9`): the modulator makes the
+  radio's rate itself (native: the lowest of 2–20 MS/s with a quarter to
+  spare: 10 MS/s for 6.9 MBd), the NIT carries the cable delivery descriptor,
+  the safety model is the TX's (arm, licence, cable and attenuator). The
+  modulator is a polyphase table now (512 phases × 25 taps, the vector dot
+  product): 99 → 29 % of a core at 10 MS/s. A test decodes the TX's own cs8
+  bytes with the receiver.
+
+Not yet: the DOCSIS MAC layer (out of scope), the GUI's NIT hint only from
+NITs seen in this run (not kept between runs).

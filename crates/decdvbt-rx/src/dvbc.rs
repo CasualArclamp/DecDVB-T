@@ -39,7 +39,6 @@ use std::time::{Duration, Instant};
 
 use decdvbt_core::Iq;
 use decdvbt_core::dvbc::{Constellation, Differential, Qam, ROLL_OFF, rrc_taps};
-use decdvbt_dsp::dc::DcBlocker;
 use decdvbt_dsp::ddc::Ddc;
 use decdvbt_dsp::dot::fir_cr;
 use rustfft::FftPlanner;
@@ -83,6 +82,9 @@ const PHASE_WIN: usize = 128;
 /// Symbols without a transport stream lock after which the carrier is
 /// looked for again.
 const TS_TIMEOUT: u64 = 2_000_000;
+/// The same with the symbols clean on the grid and no RS block ever good:
+/// the spectrum is likely mirrored.
+const TS_TIMEOUT_CLEAN: u64 = 300_000;
 /// MER (dB) under which the carrier counts as lost (this far under what the
 /// constellation needs, and at least this far over what unlocked symbols
 /// read: 24 dB on 256-QAM's grid, where "needs less 6" would be under it),
@@ -175,17 +177,59 @@ pub struct DvbcStatus {
     pub symbols: u64,
     /// Times the carrier was (re)acquired.
     pub acquisitions: u32,
+    /// The signal's spectrum is mirrored (I and Q swapped: a tuner that
+    /// mixes from the other side): the receiver conjugates it.
+    pub inverted: bool,
     pub outer: OuterStats,
     pub profile: DvbcProfile,
 }
 
+/// The shift of the channel to 0 Hz: a phasor turned a step a sample (in
+/// f64, made unit length again now and then so it does not drift).
+struct Nco {
+    phasor: (f64, f64),
+    step: (f64, f64),
+    n: u32,
+}
+
+impl Nco {
+    /// `None` where there is nothing to shift.
+    fn new(fs: f64, offset_hz: f64) -> Option<Nco> {
+        let w = -TAU * offset_hz / fs;
+        (offset_hz != 0.0).then_some(Nco {
+            phasor: (1.0, 0.0),
+            step: (w.cos(), w.sin()),
+            n: 0,
+        })
+    }
+
+    fn mix(&mut self, x: &[Iq], out: &mut Vec<Iq>) {
+        out.reserve(x.len());
+        for &s in x {
+            out.push(s * Iq::new(self.phasor.0 as f32, self.phasor.1 as f32));
+            let (p, q) = (self.phasor, self.step);
+            self.phasor = (p.0 * q.0 - p.1 * q.1, p.0 * q.1 + p.1 * q.0);
+            self.n += 1;
+            if self.n.is_multiple_of(1024) {
+                let m = self.phasor.0.hypot(self.phasor.1);
+                self.phasor = (self.phasor.0 / m, self.phasor.1 / m);
+            }
+        }
+    }
+}
+
 enum Front {
-    /// Shift only: the interpolator reads the radio's rate upwards.
-    Nco {
-        phasor: (f64, f64),
-        step: (f64, f64),
-        n: u32,
+    /// Shift (where the channel is off the radio's centre) and halve the
+    /// rate with a half-band filter: a radio at more than twice what the
+    /// channel needs (a HackRF at 20 MS/s for 6.9 MBd), for a quarter of a
+    /// `Ddc`'s cost there. The interpolator then reads the half rate upwards.
+    Half {
+        nco: Option<Nco>,
+        mixed: Vec<Iq>,
+        hb: decdvbt_dsp::halfband::HalfBand,
     },
+    /// Shift only: the interpolator reads the radio's rate upwards.
+    Shift(Option<Nco>),
     /// Shift, filter and (perhaps) decimate.
     Ddc(Ddc),
 }
@@ -193,14 +237,22 @@ enum Front {
 impl Front {
     fn new(fs_in: f64, offset_hz: f64, symbol_rate: f64) -> (Front, f64) {
         if fs_in < 2.0 * symbol_rate * 1.02 {
-            let w = -TAU * offset_hz / fs_in;
+            (Front::Shift(Nco::new(fs_in, offset_hz)), fs_in)
+        } else if (symbol_rate * (1.0 + ROLL_OFF) * 1.1..2.0 * symbol_rate * 1.02)
+            .contains(&(fs_in / 2.0))
+        {
+            // Half the rate still holds the channel, with room for the
+            // half-band's transition (what lies past fs/2 − edge is gone
+            // before it folds), and is under two samples a symbol: the
+            // interpolator reads it upwards, as from a radio at that rate.
+            let edge = symbol_rate * (1.0 + ROLL_OFF) / 2.0;
             (
-                Front::Nco {
-                    phasor: (1.0, 0.0),
-                    step: (w.cos(), w.sin()),
-                    n: 0,
+                Front::Half {
+                    nco: Nco::new(fs_in, offset_hz),
+                    mixed: Vec::new(),
+                    hb: decdvbt_dsp::halfband::HalfBand::new((edge / fs_in).min(0.24), 70.0),
                 },
-                fs_in,
+                fs_in / 2.0,
             )
         } else {
             let bw = (symbol_rate * (1.0 + ROLL_OFF) * 1.04).min(fs_in);
@@ -213,26 +265,18 @@ impl Front {
     fn process(&mut self, x: &[Iq], out: &mut Vec<Iq>) {
         match self {
             Front::Ddc(d) => d.process(x, out),
-            Front::Nco { phasor, step, n } => {
-                out.reserve(x.len());
-                if *step == (1.0, 0.0) {
-                    out.extend_from_slice(x);
-                    return;
-                }
-                for &s in x {
-                    let p = Iq::new(phasor.0 as f32, phasor.1 as f32);
-                    out.push(s * p);
-                    *phasor = (
-                        phasor.0 * step.0 - phasor.1 * step.1,
-                        phasor.0 * step.1 + phasor.1 * step.0,
-                    );
-                    *n += 1;
-                    if n.is_multiple_of(1024) {
-                        let m = phasor.0.hypot(phasor.1);
-                        *phasor = (phasor.0 / m, phasor.1 / m);
-                    }
-                }
+            Front::Half { nco: None, hb, .. } => hb.process(x, out),
+            Front::Half {
+                nco: Some(nco),
+                mixed,
+                hb,
+            } => {
+                mixed.clear();
+                nco.mix(x, mixed);
+                hb.process(mixed, out);
             }
+            Front::Shift(None) => out.extend_from_slice(x),
+            Front::Shift(Some(nco)) => nco.mix(x, out),
         }
     }
 }
@@ -244,8 +288,10 @@ enum Mode {
 
 pub struct DvbcReceiver {
     cfg: DvbcConfig,
-    /// The radio's DC offset (a HackRF's centre spike) taken out first.
-    dc: DcBlocker,
+    /// The radio's DC offset (a HackRF's centre spike) taken out first: a
+    /// block's mean, smoothed over blocks, subtracted (it drifts over
+    /// seconds; a per-sample filter cost a tenth of a core at 20 MS/s).
+    dc: Option<Iq>,
     dc_buf: Vec<Iq>,
     front: Front,
     interp: Interpolator,
@@ -290,6 +336,10 @@ pub struct DvbcReceiver {
     /// Constellations not to try in the next search (each failed one is
     /// struck off until all have been).
     struck: Vec<Qam>,
+    /// The spectrum is taken as mirrored, and whether the other way has been
+    /// tried for the constellation in hand (see `symbol`).
+    inverted: bool,
+    flip_tried: bool,
     /// RS blocks that came out good, at the last look, and the symbol count
     /// when one last did.
     good_blocks: u64,
@@ -324,7 +374,7 @@ impl DvbcReceiver {
         let n = cfg.eq_taps.max(EQ_PRE + 4);
         let mut rx = DvbcReceiver {
             cfg: DvbcConfig { eq_taps: n, ..cfg },
-            dc: DcBlocker::new(fs_in),
+            dc: None,
             dc_buf: Vec::new(),
             front,
             interp: Interpolator::new(),
@@ -359,6 +409,8 @@ impl DvbcReceiver {
             scope: Vec::with_capacity(SCOPE_LEN),
             scope_at: 0,
             struck: Vec::new(),
+            inverted: false,
+            flip_tried: false,
             good_blocks: 0,
             good_at: 0,
             grab: None,
@@ -370,6 +422,17 @@ impl DvbcReceiver {
         };
         rx.restart();
         rx
+    }
+
+    /// The constellation in hand is not the signal's: leave it out of the next
+    /// search (until every one has been).
+    fn strike(&mut self) {
+        if self.cfg.qam.is_none() && !self.struck.contains(&self.qam) {
+            self.struck.push(self.qam);
+        }
+        if self.struck.len() >= Qam::ALL.len() {
+            self.struck.clear();
+        }
     }
 
     /// Back to the blind equaliser, the taps a single spike.
@@ -451,7 +514,33 @@ impl DvbcReceiver {
         let t0 = Instant::now();
         self.dc_buf.clear();
         self.dc_buf.extend_from_slice(block);
-        self.dc.process(&mut self.dc_buf);
+        if !block.is_empty() {
+            // The sum in eight lanes (it vectorises), in f64 at the end.
+            let mut acc = [Iq::new(0.0, 0.0); 8];
+            let (chunks, rest) = block.as_chunks::<8>();
+            for c in chunks {
+                for (a, v) in acc.iter_mut().zip(c) {
+                    *a += v;
+                }
+            }
+            let (mut re, mut im) = (0f64, 0f64);
+            for v in acc.iter().chain(rest) {
+                re += f64::from(v.re);
+                im += f64::from(v.im);
+            }
+            let mean = Iq::new(
+                (re / block.len() as f64) as f32,
+                (im / block.len() as f64) as f32,
+            );
+            let dc = match self.dc {
+                None => mean,
+                Some(d) => d + (mean - d) * 0.2,
+            };
+            self.dc = Some(dc);
+            for v in &mut self.dc_buf {
+                *v -= dc;
+            }
+        }
         self.front_out.clear();
         self.front.process(&self.dc_buf, &mut self.front_out);
         self.buf.re.extend(self.front_out.iter().map(|c| c.re));
@@ -481,6 +570,13 @@ impl DvbcReceiver {
 
     fn process_chunk(&mut self) {
         let t0 = Instant::now();
+        // A mirrored spectrum is put right here, after the shift to 0 Hz:
+        // everything after sees the signal as sent.
+        if self.inverted {
+            for v in &mut self.chunk {
+                *v = v.conj();
+            }
+        }
         // Matched filter.
         self.mf_in.extend_from_slice(&self.chunk);
         self.mf_out.clear();
@@ -644,6 +740,7 @@ impl DvbcReceiver {
                     };
                     if locked {
                         self.struck.clear();
+                        self.flip_tried = false;
                     }
                     let floor = (self.qam.required_es_n0_db() - LOST_MER_MARGIN_DB)
                         .max(self.qam.random_mer_db() + LOST_OVER_RANDOM_DB);
@@ -652,14 +749,26 @@ impl DvbcReceiver {
                     } else {
                         *bad = 0;
                     }
-                    let timeout = !locked && *since > TS_TIMEOUT;
-                    if *bad > LOST_SYMBOLS || timeout {
-                        if self.cfg.qam.is_none() && !self.struck.contains(&self.qam) {
-                            self.struck.push(self.qam);
+                    // No packets: at last, or sooner where the symbols sit
+                    // well on the grid (a clean carrier whose sync bytes do
+                    // not come is a mirrored spectrum, not too much noise).
+                    let clean = f64::from(mer) >= self.qam.required_es_n0_db();
+                    let timeout = !locked
+                        && (*since > TS_TIMEOUT
+                            || (clean && *since > TS_TIMEOUT_CLEAN && self.good_blocks == 0));
+                    if *bad > LOST_SYMBOLS {
+                        self.strike();
+                        self.restart();
+                    } else if timeout {
+                        // The other spectrum first, then another constellation.
+                        if self.flip_tried {
+                            self.strike();
+                            self.flip_tried = false;
+                        } else {
+                            self.flip_tried = true;
                         }
-                        if self.struck.len() >= Qam::ALL.len() {
-                            self.struck.clear();
-                        }
+                        self.inverted = !self.inverted;
+                        self.status.inverted = self.inverted;
                         self.restart();
                     }
                 }
@@ -1105,10 +1214,17 @@ pub fn estimate_symbol_rate(x: &[Iq], fs: f64) -> Option<RateEstimate> {
         psd[i.min(cells - 1)] += f64::from(v.norm_sqr());
     }
     let mid = cells / 2;
-    let around = (1e6 / (cell as f64 * bin)) as usize;
-    let mut middle: Vec<f64> = psd[mid.saturating_sub(around)..(mid + around).min(cells)].to_vec();
-    middle.sort_by(f64::total_cmp);
-    let level = middle[middle.len() / 2];
+    // The channel's level: the highest of the spectrum smoothed over five
+    // cells, near the middle (a median over a fixed span would be the
+    // noise's for a channel narrower than the span).
+    let around = ((1e6f64).min(fs / 4.0) / (cell as f64 * bin)) as usize;
+    let smooth = |i: usize| -> f64 {
+        let (a, b) = (i.saturating_sub(2), (i + 3).min(cells));
+        psd[a..b].iter().sum::<f64>() / (b - a) as f64
+    };
+    let level = (mid.saturating_sub(around)..(mid + around).min(cells))
+        .map(smooth)
+        .fold(0.0, f64::max);
     // Out from the middle until three cells running are 10 dB under it.
     let edge = |dir: isize| -> f64 {
         let (mut i, mut under) = (mid as isize, 0);

@@ -5,20 +5,28 @@
 //! significant bits of each differentially coded, mapped (§9) and shaped by
 //! the square-root raised-cosine pulse at α = 0.15.
 //!
-//! The pulse is evaluated at each output sample's own time, from a fine
-//! table, so the output can be at any rate (a radio's 10 MS/s for a 6.9 MBd
-//! signal, say) with no resampler after it. Unit mean power per sample.
+//! The pulse is read at each output sample's own time, so the output can be
+//! at any rate (a radio's 10 MS/s for a 6.9 MBd signal, say) with no
+//! resampler after it: a table of the pulse at 512 phases of a symbol, the
+//! nearest phase's 25 taps against the 25 symbols around (the timing then
+//! jitters by at most 1/1024 of a symbol: an error 55 dB down). Unit mean
+//! power per sample. About 30 % of a core at 10 MS/s, 50 % at 20 (256-QAM
+//! 6.9 MBd; the test `dvbc_speed`).
 
 use decdvbt_core::Iq;
 use decdvbt_core::dvbc::{Differential, Qam, ROLL_OFF, rrc};
+use decdvbt_dsp::dot::dot_cr;
 
 use crate::outer::OuterEncoder;
 use crate::ts::{TS_LEN, TsSource};
 
 /// Symbols each side of the pulse's centre.
 const SPAN: usize = 12;
-/// Table points a symbol period.
-const RES: usize = 2048;
+/// Taps of each phase: the symbols an output sample is made of (2·SPAN + 1),
+/// padded with zeros to a multiple of eight for the vector dot product.
+const TAPS: usize = 32;
+/// Phases a symbol period.
+const PHASES: usize = 512;
 
 pub struct DvbcModulator {
     qam: Qam,
@@ -32,18 +40,30 @@ pub struct DvbcModulator {
     /// Symbols, `base` the index of `syms[0]`.
     syms: Vec<Iq>,
     base: u64,
-    /// The pulse from −SPAN−1 to SPAN+1 symbols, RES points a symbol.
-    pulse: Vec<f32>,
+    /// For each phase p (the sample p/PHASES of a symbol after symbol k),
+    /// the taps for symbols k − SPAN … k + SPAN, in that order.
+    phases: Vec<[f32; TAPS]>,
     /// Output samples a symbol, and the next output sample's index.
     ratio: f64,
     n: u64,
+    symbol_rate: f64,
 }
 
 impl DvbcModulator {
     /// `qam` at `symbol_rate` Bd, sampled at `fs` Hz, carrying `ts`.
     pub fn new(qam: Qam, symbol_rate: f64, fs: f64, ts: Box<dyn TsSource>) -> DvbcModulator {
-        let pulse = (0..=(2 * (SPAN + 1) * RES))
-            .map(|i| rrc(i as f64 / RES as f64 - (SPAN + 1) as f64, ROLL_OFF) as f32)
+        // Phase p of symbol k: t = k + p/PHASES; symbol k − SPAN + i is
+        // t − (k − SPAN + i) = p/PHASES + SPAN − i symbols from it.
+        let phases = (0..=PHASES)
+            .map(|p| {
+                std::array::from_fn(|i| {
+                    if i <= 2 * SPAN {
+                        rrc(p as f64 / PHASES as f64 + SPAN as f64 - i as f64, ROLL_OFF) as f32
+                    } else {
+                        0.0
+                    }
+                })
+            })
             .collect();
         DvbcModulator {
             qam,
@@ -55,14 +75,20 @@ impl DvbcModulator {
             nbits: 0,
             syms: Vec::new(),
             base: 0,
-            pulse,
+            phases,
             ratio: fs / symbol_rate,
             n: 0,
+            symbol_rate,
         }
     }
 
     pub fn qam(&self) -> Qam {
         self.qam
+    }
+
+    /// Symbol rate, Bd.
+    pub fn symbol_rate(&self) -> f64 {
+        self.symbol_rate
     }
 
     /// Make symbols until there are at least `upto` (counted from the start).
@@ -89,30 +115,37 @@ impl DvbcModulator {
         }
     }
 
-    #[inline]
-    fn h(&self, t: f64) -> f32 {
-        // t in symbols, |t| ≤ SPAN + 1: linear interpolation in the table.
-        let x = (t + (SPAN + 1) as f64) * RES as f64;
-        let i = x as usize;
-        let f = (x - i as f64) as f32;
-        self.pulse[i] + f * (self.pulse[i + 1] - self.pulse[i])
-    }
-
     /// The next `n` output samples, appended to `out`.
     pub fn generate(&mut self, n: usize, out: &mut Vec<Iq>) {
         out.reserve(n);
+        let step = 1.0 / self.ratio;
+        // The sample's time in symbols, as a whole symbol and a fraction,
+        // stepped (and put right from the sample count now and then, so it
+        // does not drift).
+        let ratio = self.ratio;
+        let exact = |n: u64| {
+            let t = n as f64 / ratio + SPAN as f64;
+            (t as u64, t - t.floor())
+        };
+        let (mut k, mut frac) = exact(self.n);
         for _ in 0..n {
-            let t = self.n as f64 / self.ratio + SPAN as f64;
-            self.n += 1;
-            let k = t as u64;
-            let frac = t - k as f64;
-            self.fill_to(k + SPAN as u64 + 1);
-            let mut y = Iq::new(0.0, 0.0);
-            for j in -(SPAN as i64)..=SPAN as i64 {
-                let idx = (k as i64 - j) as u64 - self.base;
-                y += self.syms[idx as usize] * self.h(frac + j as f64);
+            if self.n.is_multiple_of(65_536) {
+                (k, frac) = exact(self.n);
             }
-            out.push(y);
+            self.n += 1;
+            // The nearest phase (the last one is the next symbol's first).
+            let p = (frac * PHASES as f64 + 0.5) as usize;
+            if k + (TAPS - SPAN) as u64 >= self.base + self.syms.len() as u64 {
+                self.fill_to(k + (TAPS - SPAN) as u64 + 64);
+            }
+            let first = (k - SPAN as u64 - self.base) as usize;
+            out.push(dot_cr(&self.syms[first..first + TAPS], &self.phases[p]));
+            frac += step;
+            if frac >= 1.0 {
+                let w = frac as u64;
+                k += w;
+                frac -= w as f64;
+            }
         }
         // Drop the symbols no output reaches any more.
         let t = self.n as f64 / self.ratio + SPAN as f64;
@@ -166,5 +199,31 @@ mod tests {
             worst = worst.max((y - p).norm());
         }
         assert!(worst < 0.02, "{worst}");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::ts::TestStream;
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p decdvbt-mod dvbc_speed -- --ignored --nocapture"]
+    fn dvbc_speed() {
+        for fs in [10e6, 20e6] {
+            let mut m = DvbcModulator::new(Qam::Qam256, 6.9e6, fs, Box::new(TestStream::default()));
+            let mut out = Vec::new();
+            m.generate(100_000, &mut out);
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                out.clear();
+                m.generate(500_000, &mut out);
+            }
+            let s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "{:.0} MS/s: {:.0} % of a core",
+                fs / 1e6,
+                100.0 * s / (1e7 / fs)
+            );
+        }
     }
 }

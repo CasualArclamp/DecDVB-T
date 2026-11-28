@@ -622,6 +622,12 @@ struct App {
     cable_rate: Option<f64>,
     cable_qam: Option<Qam>,
     cable_sent: Option<Option<CableAsk>>,
+    /// Cable multiplexes as the NITs seen so far describe them, by centre
+    /// (kHz), and what that gave the frequency tuned (asked once a tuning,
+    /// so a NIT arriving on the channel in hand does not restart it; `None`
+    /// once it has failed there).
+    cable_nit: HashMap<u64, decdvbt_ts::psi::CableDelivery>,
+    cable_hint: Option<(f64, Option<decdvbt_ts::psi::CableDelivery>)>,
     dec_packets: u64,
     dec_rate: Option<(u64, Instant, f64)>,
     started: Instant,
@@ -903,6 +909,8 @@ impl App {
             cable_rate: prefs::get("cable_rate").and_then(|r| r.parse().ok()),
             cable_qam: prefs::get("cable_qam").and_then(|q| Qam::parse(&q)),
             cable_sent: None,
+            cable_nit: HashMap::new(),
+            cable_hint: None,
             dec_packets: 0,
             dec_rate: None,
             stats: Stats::default(),
@@ -1316,9 +1324,31 @@ impl App {
     /// the symbol rate and constellation picked (it restarts the receiver).
     fn sync_cable(&mut self) {
         let Some(s) = &self.session else { return };
+        // What a NIT says of the frequency tuned, decided once a tuning; a
+        // hint that has not locked in six tries is dropped for a search.
+        let vfo = self.vfo_hz.unwrap_or(self.centre_hz);
+        if self.cable() && self.cable_hint.map(|h| h.0) != Some(vfo) {
+            let hint = self
+                .cable_nit
+                .values()
+                .find(|c| (c.centre_hz as f64 - vfo).abs() < 100e3)
+                .copied();
+            self.cable_hint = Some((vfo, hint));
+        }
+        if let (Some((v, Some(_))), Some(st)) = (self.cable_hint, &self.dvbc)
+            && st.acquisitions >= 6
+            && st.state != DvbcState::Locked
+            && st.outer.packets == 0
+        {
+            self.cable_hint = Some((v, None));
+        }
+        let hint = self.cable_hint.and_then(|h| h.1);
         let ask = self.cable().then(|| CableAsk {
-            symbol_rate: self.cable_rate.map(|r| r * 1e6),
-            qam: self.cable_qam,
+            symbol_rate: self
+                .cable_rate
+                .map(|r| r * 1e6)
+                .or(hint.map(|h| h.symbol_rate)),
+            qam: self.cable_qam.or(hint.and_then(|h| h.qam)),
         });
         if self.cable_sent != Some(ask) {
             s.rx.send(Command::Cable(ask));
@@ -1401,6 +1431,12 @@ impl App {
         if self.ts_at.elapsed() >= Duration::from_millis(250) {
             self.ts_at = Instant::now();
             self.ts = s.rx.ts_view();
+            // Cable multiplexes the NIT describes, for the next tuning.
+            for t in &self.ts.report.network.transponders {
+                if let Some(c) = t.cable {
+                    self.cable_nit.insert(c.centre_hz / 1000, c);
+                }
+            }
         }
         // The guide window and simple mode (its guide and banner) read it.
         if (self.epg_window.open || self.simple.on)
@@ -2377,13 +2413,16 @@ impl App {
         let carrier = st.is_some_and(|s| matches!(s.state, DvbcState::Carrier | DvbcState::Locked));
         let mut details = Vec::new();
         if let Some(s) = st {
+            let from_nit = self.cable_rate.is_none() && self.cable_hint.and_then(|h| h.1).is_some();
             if s.symbol_rate > 0.0 {
                 details.push(kv(
                     "symbol rate",
                     format!(
                         "{:.4} MBd{}",
                         s.symbol_rate / 1e6,
-                        if self.cable_rate.is_none() {
+                        if from_nit {
+                            " (NIT)"
+                        } else if self.cable_rate.is_none() {
                             " (found)"
                         } else {
                             ""
@@ -2391,7 +2430,18 @@ impl App {
                     ),
                 ));
             }
-            details.push(kv("receiver", s.state.name().to_string()));
+            details.push(kv(
+                "receiver",
+                format!(
+                    "{}{}",
+                    s.state.name(),
+                    if s.inverted {
+                        ", spectrum inverted"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
             if carrier {
                 details.push(kv("carrier", format!("{:+.1} kHz", s.cfo_hz / 1e3)));
                 details.push(kv("clock", format!("{:+.1} ppm", s.sco_ppm)));

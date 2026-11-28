@@ -397,3 +397,147 @@ fn the_scopes_and_the_channel_come_from_the_equaliser() {
         "an echo at −14 dB ripples the response: {ripple}"
     );
 }
+
+#[test]
+fn a_mirrored_spectrum_is_found() {
+    use decdvbt_rx::dvbc::DvbcAuto;
+    for qam in [Qam::Qam64, Qam::Qam256] {
+        let fs = 10e6;
+        let ch = Channel {
+            cfo_hz: 15_000.0,
+            cn_db: Some(qam.required_es_n0_db() + 9.0),
+            seed: 6,
+            ..Channel::default()
+        };
+        let rs = 6.9e6;
+        let mut m = DvbcModulator::new(qam, rs, fs, Box::new(TestStream::default()));
+        let mut radio = RadioSim::new(&ch, fs, 1.0, rs);
+        let mut rx = DvbcAuto::new(fs, 0.0, None, None);
+        let (mut a, mut c) = (Vec::new(), Vec::new());
+        let mut ts = Vec::new();
+        for _ in 0..(0.25 * fs) as usize / 65_536 {
+            a.clear();
+            c.clear();
+            m.generate(65_536, &mut a);
+            radio.process(&a, &mut c);
+            // I and Q swapped: the spectrum mirrored.
+            for v in &mut c {
+                *v = Iq::new(v.im, v.re);
+            }
+            rx.push(&c);
+            rx.take_ts(&mut ts);
+        }
+        let s = rx.status();
+        let good = ts
+            .as_chunks::<TS_LEN>()
+            .0
+            .iter()
+            .filter(|p| check_test_payload(p.as_slice()).is_some())
+            .count();
+        eprintln!(
+            "mirrored {}: {:?} {:?} inverted {} acq {} MER {:.1} good {good}",
+            qam.name(),
+            s.state,
+            s.qam,
+            s.inverted,
+            s.acquisitions,
+            s.mer_db
+        );
+        assert_eq!(s.state, DvbcState::Locked);
+        assert!(s.inverted);
+        assert_eq!(s.qam, Some(qam));
+        assert!(good > 500);
+    }
+}
+
+#[test]
+fn narrow_channels_have_their_rate_found_and_decode() {
+    use decdvbt_rx::dvbc::{DvbcAuto, estimate_symbol_rate};
+    // EN 300 429 annex B's narrow examples: 3.42–3.48 and 1.74 MBd, on a
+    // 10 MS/s radio and on a HackRF's lowest, 2 MS/s.
+    for (rs, fs) in [(3.48e6, 10e6), (1.74e6, 10e6), (1.74e6, 2e6), (0.5e6, 2e6)] {
+        let ch = Channel {
+            cn_db: Some(30.0),
+            cfo_hz: 3_000.0,
+            seed: 8,
+            ..Channel::default()
+        };
+        let mut m = DvbcModulator::new(Qam::Qam64, rs, fs, Box::new(TestStream::default()));
+        let mut radio = RadioSim::new(&ch, fs, 1.0, rs);
+        let (mut a, mut x) = (Vec::new(), Vec::new());
+        // 0.6 s: a narrow channel's symbols come slowly.
+        m.generate((0.6 * fs) as usize, &mut a);
+        radio.process(&a, &mut x);
+        let e = estimate_symbol_rate(&x[..(1 << 19).min(x.len())], fs).expect("a rate");
+        assert!((e.rate - rs).abs() < 30.0, "{} for {rs} at {fs}", e.rate);
+        let mut rx = DvbcAuto::new(fs, 0.0, None, None);
+        let mut ts = Vec::new();
+        for b in x.chunks(65_536) {
+            rx.push(b);
+            rx.take_ts(&mut ts);
+        }
+        let s = rx.status();
+        let good = ts
+            .as_chunks::<TS_LEN>()
+            .0
+            .iter()
+            .filter(|p| check_test_payload(p.as_slice()).is_some())
+            .count();
+        eprintln!(
+            "{:.3} MBd at {:.0} MS/s: found {:.1}, {:?}, MER {:.1}, good {good}",
+            rs / 1e6,
+            fs / 1e6,
+            e.rate,
+            s.state,
+            s.mer_db
+        );
+        assert_eq!(s.state, DvbcState::Locked);
+        assert!(good > 100);
+    }
+}
+
+#[test]
+fn a_channel_off_the_radios_centre() {
+    use decdvbt_rx::dvbc::DvbcAuto;
+    // 20 MS/s with the channel 2.5 MHz up (the half-band path, shifted
+    // first) and 10 MS/s with it 0.6 MHz down (the shift-only path).
+    for (fs, off, rs) in [(20e6, 2.5e6, 6.111e6), (10e6, -0.6e6, 6.875e6)] {
+        let ch = Channel {
+            cn_db: Some(32.0),
+            seed: 12,
+            ..Channel::default()
+        };
+        let mut m = DvbcModulator::new(Qam::Qam64, rs, fs, Box::new(TestStream::default()));
+        let mut radio = RadioSim::new(&ch, fs, 1.0, rs);
+        let (mut a, mut c) = (Vec::new(), Vec::new());
+        m.generate((0.12 * fs) as usize, &mut a);
+        let w = std::f64::consts::TAU * off / fs;
+        for (k, v) in a.iter_mut().enumerate() {
+            *v *= Iq::from_polar(1.0, (w * k as f64).rem_euclid(std::f64::consts::TAU) as f32);
+        }
+        radio.process(&a, &mut c);
+        let mut rx = DvbcAuto::new(fs, off, None, None);
+        let mut ts = Vec::new();
+        for b in c.chunks(65_536) {
+            rx.push(b);
+            rx.take_ts(&mut ts);
+        }
+        let s = rx.status();
+        let good = ts
+            .as_chunks::<TS_LEN>()
+            .0
+            .iter()
+            .filter(|p| check_test_payload(p.as_slice()).is_some())
+            .count();
+        eprintln!(
+            "{:.0} MS/s, {:+.1} MHz off: {:?} {:.4} MBd MER {:.1} good {good}",
+            fs / 1e6,
+            off / 1e6,
+            s.state,
+            s.symbol_rate / 1e6,
+            s.mer_db
+        );
+        assert_eq!(s.state, DvbcState::Locked);
+        assert!(good > 1000);
+    }
+}

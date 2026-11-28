@@ -183,6 +183,14 @@ impl App {
         if let Some(t2) = &opts.t2 {
             set.t2 = t2.clone();
             set.use_t2 = true;
+            set.use_dvbc = false;
+        }
+        if let Some((qam, rate)) = opts.dvbc {
+            set.use_dvbc = true;
+            set.dvbc_qam = qam;
+            if let Some(r) = rate {
+                set.dvbc_rate_mbd = r;
+            }
         }
         if let Some(c) = opts.centre_hz {
             set.centre_hz = c;
@@ -388,12 +396,22 @@ impl App {
 
     /// The DVB-T2 mode while 1.7 MHz is chosen; `None` is DVB-T.
     fn tx_t2(&self) -> Option<T2Config> {
-        self.set.use_t2.then(|| self.set.t2.clone())
+        (self.set.use_t2 && !self.set.use_dvbc).then(|| self.set.t2.clone())
+    }
+
+    /// DVB-C while it is the standard chosen.
+    fn tx_dvbc(&self) -> Option<decdvbt_tx::config::DvbcTx> {
+        self.set.use_dvbc.then_some(decdvbt_tx::config::DvbcTx {
+            qam: self.set.dvbc_qam,
+            symbol_rate: self.set.dvbc_rate_mbd * 1e6,
+        })
     }
 
     /// The channel's width the form says.
     fn bandwidth(&self) -> Bandwidth {
-        if self.set.use_t2 {
+        if self.set.use_dvbc {
+            Bandwidth::Mhz8
+        } else if self.set.use_t2 {
             self.set.t2.bandwidth
         } else {
             self.set.mode.bandwidth
@@ -406,6 +424,7 @@ impl App {
         c.video.audio_codec = self.set.audio_codec;
         c.mode = self.set.mode;
         c.t2 = self.tx_t2();
+        c.dvbc = self.tx_dvbc();
         c.centre_hz = self.set.centre_hz;
         c.rate = self.set.rate;
         c
@@ -457,6 +476,7 @@ impl App {
         c.loop_input = self.set.loop_input;
         c.mode = self.set.mode;
         c.t2 = self.tx_t2();
+        c.dvbc = self.tx_dvbc();
         c.centre_hz = self.set.centre_hz;
         c.rate = self.set.rate;
         c.level_dbfs = self.set.level_dbfs;
@@ -1138,6 +1158,39 @@ impl App {
         Self::section(ui, "MODE");
         let locked = self.locked();
         let r = ui.add_enabled_ui(!locked, |ui| {
+            // The standard: DVB-T, DVB-T2 (1.7 MHz) or DVB-C (cable).
+            ui.horizontal(|ui| {
+                ui.label("Standard");
+                let now = if self.set.use_dvbc {
+                    2
+                } else if self.set.use_t2 {
+                    1
+                } else {
+                    0
+                };
+                let mut pick = now;
+                egui::ComboBox::from_id_salt("standard")
+                    .selected_text(["DVB-T", "DVB-T2 (1.7 MHz)", "DVB-C (cable)"][now])
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut pick, 0, "DVB-T");
+                        ui.selectable_value(&mut pick, 1, "DVB-T2 (1.7 MHz)");
+                        ui.selectable_value(&mut pick, 2, "DVB-C (cable)");
+                    })
+                    .response
+                    .on_hover_text(
+                        "DVB-C is a cable network's single QAM carrier (EN 300 429). Send it \
+                         into a coax with an attenuator: a cable band is not yours to radiate in.",
+                    );
+                if pick != now {
+                    self.set.use_dvbc = pick == 2;
+                    self.set.use_t2 = pick == 1;
+                }
+            });
+            if self.set.use_dvbc {
+                self.dvbc_controls(ui);
+                return;
+            }
             let presets = modeinfo::presets();
             let current = modeinfo::preset_of(&self.set.mode, self.tx_t2().as_ref());
             ui.horizontal(|ui| {
@@ -1225,9 +1278,10 @@ impl App {
         if locked {
             r.response.on_hover_text(STOP_FIRST);
         }
-        let sum = match self.tx_t2() {
-            Some(t2) => modeinfo::t2_summary(&t2),
-            None => modeinfo::summary(&self.set.mode),
+        let sum = match (self.tx_dvbc(), self.tx_t2()) {
+            (Some(c), _) => modeinfo::dvbc_summary(&c),
+            (None, Some(t2)) => modeinfo::t2_summary(&t2),
+            (None, None) => modeinfo::summary(&self.set.mode),
         };
         ui.label(RichText::new(format!("-> {}", sum.rate_line())).strong());
         ui.label(RichText::new(format!("   {}", sum.picture_line(25))).weak());
@@ -1260,6 +1314,40 @@ impl App {
                  DVB-T2's narrow channel. Both run the radio at 2 MS/s.",
             );
         (pick != now).then_some(pick)
+    }
+
+    /// DVB-C's controls: the constellation and the symbol rate.
+    fn dvbc_controls(&mut self, ui: &mut egui::Ui) {
+        use decdvbt_core::dvbc::Qam;
+        ui.horizontal(|ui| {
+            let mut q = self.set.dvbc_qam;
+            egui::ComboBox::from_id_salt("dvbc_qam")
+                .selected_text(q.name())
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    for c in Qam::ALL {
+                        ui.selectable_value(&mut q, c, c.name());
+                    }
+                })
+                .response
+                .on_hover_text("Constellation (no inner code: RS(204,188) only)");
+            self.set.dvbc_qam = q;
+            let mut r = self.set.dvbc_rate_mbd;
+            egui::ComboBox::from_id_salt("dvbc_rate")
+                .selected_text(format!("{r} MBd"))
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    for v in [6.9, 6.875, 6.111, 5.0, 3.45, 1.74] {
+                        ui.selectable_value(&mut r, v, format!("{v} MBd"));
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Symbol rate. 6.9 MBd fills an 8 MHz cable channel (7.9 MHz wide); \
+                     the radio runs at the lowest usual rate with room for it.",
+                );
+            self.set.dvbc_rate_mbd = r;
+        });
     }
 
     /// The DVB-T2 (1.7 MHz) mode's controls: constellation, rate, guard; FFT

@@ -267,7 +267,7 @@ fn run_dvbc(
         pct(p.outer)
     );
     println!(
-        "DVB-C {} at {:.4} MBd{}: {}, {} acquisition(s), MER {:.1} dB, carrier {:+.0} Hz, clock {:+.1} ppm",
+        "DVB-C {} at {:.4} MBd{}: {}{}, {} acquisition(s), MER {:.1} dB, carrier {:+.0} Hz, clock {:+.1} ppm",
         st.qam.map_or("?", |q| q.name()),
         st.symbol_rate / 1e6,
         rx.estimate().map_or(String::new(), |e| format!(
@@ -276,6 +276,11 @@ fn run_dvbc(
             e.width / 1e6
         )),
         st.state.name(),
+        if st.inverted {
+            " (spectrum inverted)"
+        } else {
+            ""
+        },
         st.acquisitions,
         st.mer_db,
         st.cfo_hz,
@@ -783,6 +788,41 @@ fn summarise(an: &TsAnalyser) {
     );
     if let Some(n) = &r.network.name {
         println!("network: {n}");
+    }
+    // The network's multiplexes as its NIT lists them, where it says how
+    // they are sent: by frequency, each once, the first with this stream's
+    // id marked (a NIT can list another network's multiplex under the same
+    // id), forty at most.
+    let mut listed: Vec<(u64, String, u16)> = r
+        .network
+        .transponders
+        .iter()
+        .filter_map(|t| {
+            if let Some(c) = t.cable {
+                Some((c.centre_hz, format!("DVB-C {}", c.describe()), t.ts_id))
+            } else {
+                t.terrestrial
+                    .map(|d| (d.centre_hz, format!("DVB-T {}", d.describe()), t.ts_id))
+            }
+        })
+        .collect();
+    listed.sort_by_key(|l| l.0);
+    listed.dedup_by_key(|l| l.0);
+    if !listed.is_empty() {
+        println!("the network's multiplexes (NIT): {}", listed.len());
+        let mut marked = false;
+        for (hz, what, ts) in listed.iter().take(40) {
+            let this = !marked && Some(*ts) == r.ts_id;
+            marked |= this;
+            println!(
+                "  {:8.3} MHz  {what}  ts {ts:#06x}{}",
+                *hz as f64 / 1e6,
+                if this { "  <- this one" } else { "" }
+            );
+        }
+        if listed.len() > 40 {
+            println!("  ... and {} more", listed.len() - 40);
+        }
     }
     println!("{} service(s):", r.programmes.len());
     for p in &r.programmes {

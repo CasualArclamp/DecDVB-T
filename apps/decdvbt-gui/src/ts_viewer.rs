@@ -239,6 +239,15 @@ fn network_tab(ui: &mut Ui, view: &TsView) {
             k => format!("  {:.3} MHz", f64::from(k) / 1e3),
         };
         let head = match (t.terrestrial, t.t2) {
+            _ if t.cable.is_some() => {
+                let c = t.cable.expect("checked");
+                format!(
+                    "{:.3} MHz  DVB-C {}  ts {:#06x}{mark}",
+                    c.centre_hz as f64 / 1e6,
+                    c.describe(),
+                    t.ts_id,
+                )
+            }
             (Some(ter), _) => format!(
                 "{:.3} MHz  {}{}  ts {:#06x}{mark}",
                 ter.centre_hz as f64 / 1e6,
