@@ -99,6 +99,15 @@ impl Qam {
         symbol_rate * self.bits() as f64 * 188.0 / 204.0
     }
 
+    /// The MER (dB) that points spread evenly over the decision cells give
+    /// — what an unlocked receiver reads: no MER at or near it shows a lock.
+    /// 11.8 dB for 16-QAM up to 24.1 for 256-QAM.
+    pub fn random_mer_db(self) -> f64 {
+        let s = f64::from(self.constellation().scale);
+        // Cells 2s wide: each axis's error uniform over ±s, variance s²/3.
+        -10.0 * (2.0 * s * s / 3.0).log10()
+    }
+
     /// Es/N0 (dB) for a pre-RS BER of 2·10⁻⁴ (quasi-error-free after the
     /// RS code), on an ideal channel. EN 300 429 gives no table; these are
     /// the usual figures for the uncoded constellations (ETR 290 / receiver
@@ -359,6 +368,14 @@ mod tests {
             for &(x, y) in &c.grid {
                 assert!(x.abs() < c.side as i32 && y.abs() < c.side as i32);
             }
+        }
+    }
+
+    #[test]
+    fn random_mer_is_what_unlocked_symbols_read() {
+        let want = [(Qam::Qam16, 11.8), (Qam::Qam64, 18.0), (Qam::Qam256, 24.1)];
+        for (q, db) in want {
+            assert!((q.random_mer_db() - db).abs() < 0.1, "{}", q.name());
         }
     }
 

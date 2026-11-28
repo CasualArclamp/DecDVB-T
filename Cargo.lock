@@ -648,6 +648,7 @@ dependencies = [
  "decdvbt-mod",
  "decdvbt-rx",
  "decdvbt-ts",
+ "rustfft",
 ]
 
 [[package]]
@@ -770,6 +771,7 @@ dependencies = [
 name = "decdvbt-rx"
 version = "0.5.2"
 dependencies = [
+ "anyhow",
  "decdvbt-core",
  "decdvbt-dsp",
  "decdvbt-fec",

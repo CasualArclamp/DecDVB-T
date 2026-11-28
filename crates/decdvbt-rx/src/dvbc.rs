@@ -2,7 +2,9 @@
 //! The DVB-C receiver (EN 300 429): a single QAM carrier, from the radio's
 //! samples to transport packets.
 //!
-//! 1. **Front.** The channel is shifted to DC; a radio faster than two
+//! 1. **Front.** The radio's DC offset is taken out (it would sit in the
+//!    middle of the channel, under the constellation), the channel is
+//!    shifted to DC; a radio faster than two
 //!    samples a symbol is filtered first (`Ddc`), so nothing folds in when
 //!    the interpolator reads it at the slower rate.
 //! 2. **Interpolation** to two samples a symbol, at positions the timing
@@ -37,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use decdvbt_core::Iq;
 use decdvbt_core::dvbc::{Constellation, Differential, Qam, ROLL_OFF, rrc_taps};
+use decdvbt_dsp::dc::DcBlocker;
 use decdvbt_dsp::ddc::Ddc;
 use decdvbt_dsp::dot::fir_cr;
 use rustfft::FftPlanner;
@@ -78,9 +81,13 @@ const ACQ_LEN: usize = 8192;
 const PHASE_WIN: usize = 128;
 /// Symbols without a transport stream lock after which the carrier is
 /// looked for again.
-const TS_TIMEOUT: u64 = 150_000;
-/// MER (dB) under which the carrier counts as lost, and for how long.
+const TS_TIMEOUT: u64 = 2_000_000;
+/// MER (dB) under which the carrier counts as lost (this far under what the
+/// constellation needs, and at least this far over what unlocked symbols
+/// read: 24 dB on 256-QAM's grid, where "needs less 6" would be under it),
+/// and for how long.
 const LOST_MER_MARGIN_DB: f64 = 6.0;
+const LOST_OVER_RANDOM_DB: f64 = 3.0;
 const LOST_SYMBOLS: u64 = 200_000;
 /// Chunks the AGC settles over before the equaliser starts.
 const WARM_CHUNKS: u32 = 32;
@@ -228,6 +235,9 @@ enum Mode {
 
 pub struct DvbcReceiver {
     cfg: DvbcConfig,
+    /// The radio's DC offset (a HackRF's centre spike) taken out first.
+    dc: DcBlocker,
+    dc_buf: Vec<Iq>,
     front: Front,
     interp: Interpolator,
     /// The front's output (planar, for the interpolator's SIMD), and the
@@ -284,6 +294,8 @@ impl DvbcReceiver {
         let n = cfg.eq_taps.max(EQ_PRE + 4);
         let mut rx = DvbcReceiver {
             cfg: DvbcConfig { eq_taps: n, ..cfg },
+            dc: DcBlocker::new(fs_in),
+            dc_buf: Vec::new(),
             front,
             interp: Interpolator::new(),
             front_out: Vec::new(),
@@ -369,8 +381,11 @@ impl DvbcReceiver {
     /// Feed the radio's samples.
     pub fn push(&mut self, block: &[Iq]) {
         let t0 = Instant::now();
+        self.dc_buf.clear();
+        self.dc_buf.extend_from_slice(block);
+        self.dc.process(&mut self.dc_buf);
         self.front_out.clear();
-        self.front.process(block, &mut self.front_out);
+        self.front.process(&self.dc_buf, &mut self.front_out);
         self.buf.re.extend(self.front_out.iter().map(|c| c.re));
         self.buf.im.extend(self.front_out.iter().map(|c| c.im));
         self.status.profile.front += t0.elapsed();
@@ -551,7 +566,9 @@ impl DvbcReceiver {
                     if locked {
                         self.struck.clear();
                     }
-                    if f64::from(mer) < self.qam.required_es_n0_db() - LOST_MER_MARGIN_DB {
+                    let floor = (self.qam.required_es_n0_db() - LOST_MER_MARGIN_DB)
+                        .max(self.qam.random_mer_db() + LOST_OVER_RANDOM_DB);
+                    if f64::from(mer) < floor {
                         *bad += CHUNK_SYMS as u64;
                     } else {
                         *bad = 0;
@@ -663,9 +680,10 @@ impl DvbcReceiver {
                         .sum::<f64>()
                         / n as f64;
                     let mer = -10.0 * e.max(1e-12).log10();
-                    // Denser constellations fit noise better: judge each
-                    // by its margin over what it needs.
-                    let score = mer - q.required_es_n0_db();
+                    // Denser constellations fit anything better (points
+                    // spread evenly read 11.8 dB on 16-QAM, 24 on 256): judge
+                    // each by how far it stands over that.
+                    let score = mer - q.random_mer_db();
                     if score > best.0 {
                         best = (score, q);
                     }

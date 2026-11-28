@@ -277,6 +277,42 @@ symbol loop (equaliser, carrier, decisions) ~28, interpolator ~8, matched filter
 ~7, outer ~5. The equaliser runs planar with an AVX2/FMA build chosen at run
 time; the rest of the symbol loop is the serial decision→PLL→next-symbol chain.
 
+**Live test (2026-11-28, HackRF One on a house cable feed).** The band, from
+`examples/cable_survey` (a sweep at 20 MS/s) and the clock line of |x|² per
+channel: EuroDOCSIS at 6.952 MBd on 162–250 MHz, DVB-C on 306–570 MHz in an 8
+MHz raster at 6.900 MBd (256-QAM), 6.875 and 6.111 MBd (64-QAM). Every 64-QAM
+multiplex decodes (314, 370, 378, 402, 434, 442, 466 MHz; MER 22–24 dB, a few
+per cent of RS blocks uncorrectable); 370 MHz is an Axing head-end's network
+with 10 services (TELE 5, DMAX, SPORT1, …). The 256-QAM multiplexes do not:
+24–25 dB is what arrives, 256-QAM wants 27–28. What was found on the way:
+
+- **The HackRF's DC offset** sits in the middle of a centre-tuned channel and
+  passes the matched filter and the equaliser untouched; a running DC blocker
+  in front took 370 MHz from MER 18.7 (no packets) to 23.3 dB (decoding).
+- **The gains**: the C/N between a channel and the empty 254–302 MHz gap grows
+  with the front-end gain up to the RF amp on and LNA 24–32 (~31 dB) and gets
+  worse past it (LNA 40 lifts the gap: intermodulation). `--amp --lna 32 --vga
+  8` at 20 MS/s. With the whole cable band at its input the HackRF's own
+  dynamic range is the limit; a channel filter or a better radio is the way to
+  256-QAM.
+- **What unlocked symbols read**: points spread over the decision cells give
+  a MER of 11.8 (16-QAM) to 24.1 dB (256-QAM). The first version took 24 dB on
+  256-QAM's grid as a carrier (its loss threshold, 27 − 6, was under it) and
+  chose the constellation by margin over need, which favours the dense ones on
+  noise. Both now count from `Qam::random_mer_db`.
+- Not the cause (each measured on captures): phase noise (the fourth-power line
+  of the equalised symbols is as sharp as on a simulated signal; the error is
+  isotropic and does not grow with the radius), I/Q imbalance (a widely linear
+  equaliser's conjugate taps stay at zero), long echoes (nothing above −44 dB
+  past 1.5 µs), dropped USB buffers (none).
+- The transport stream lock is given 2 M symbols (0.3 s): a real channel's
+  decision-directed equaliser takes far longer than the loopback tests'.
+
+Tools: `decdvbt-cli` examples `cable_survey` (PSD of a band in 1 MHz cells
+with the ADC level) and `hackrf_record` (a cs8 capture at any centre, gains,
+rate and baseband filter, with dropped buffers counted); `decdvbt-rx` example
+`dvbc_file` (the receiver over a capture, the scope symbols and taps dumped).
+
 Not yet: the engine and the GUI (scopes, band scan, cable channel raster),
 finding the symbol rate blind, spectral inversion, reading the cable delivery
 descriptor (0x44) from the NIT, the transmitter app.

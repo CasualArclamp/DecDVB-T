@@ -18,3 +18,4 @@ rustfft.workspace = true
 
 [dev-dependencies]
 decdvbt-mod = { path = "../decdvbt-mod" }
+anyhow.workspace = true
