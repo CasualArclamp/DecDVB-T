@@ -25,7 +25,12 @@
 //! symbol rate, mini-slot and burst profiles), MAP (the upstream's use: the
 //! mini-slots granted for data over those mapped, and how many distinct
 //! service ids were granted), MDD (DOCSIS 3.0: the downstream channel list,
-//! the upstream channels, the IP provisioning mode).
+//! the upstream channels, the IP provisioning mode), and DOCSIS 3.1's OCD and
+//! DPD: an OFDM downstream's layout (FFT size, cyclic prefix, where its
+//! subcarriers lie, which are excluded, pilots or the PLC) and the bit loading
+//! of each of its profiles, from which the profile's gross rate follows. A
+//! version 5 message may come in parts (the header's multipart byte: the
+//! last part's number high, this part's low); the parts are put together.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -166,6 +171,132 @@ pub struct Mdd {
     pub early_auth: Option<bool>,
 }
 
+/// What a subcarrier of an OFDM channel is used for (the OCD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Data,
+    Pilot,
+    Excluded,
+    Plc,
+}
+
+/// OFDM's sample rate, Hz (MULPI 3.1, PHY 3.1 §7.5): 4096 or 8192 samples a
+/// symbol before the cyclic prefix.
+const OFDM_FS: f64 = 204.8e6;
+
+/// An OFDM subcarrier's loading by its bits: "zero", "QPSK", "4096-QAM", ….
+pub fn loading_name(bits: u8) -> String {
+    match bits {
+        0 => "zero".into(),
+        2 => "QPSK".into(),
+        b => format!("{}-QAM", 1u32 << b),
+    }
+}
+
+/// One profile of an OFDM channel (the DPD), as bit loading over the
+/// channel's data subcarriers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfdmProfile {
+    /// 0–15 the data profiles A, B, …; 255 the NCP's.
+    pub id: u8,
+    pub ccc: u8,
+    /// (bits a subcarrier, subcarriers), most bits first; 0 is zero-bit loaded.
+    pub loading: Vec<(u8, usize)>,
+    /// Mean bits a data subcarrier.
+    pub mean_bits: f64,
+    /// Bits a second over all data subcarriers, before the FEC (and the
+    /// scattered pilots, which the OCD does not list), b/s.
+    pub gross_bps: f64,
+}
+
+impl OfdmProfile {
+    /// "A", "B", … or "NCP".
+    pub fn name(&self) -> String {
+        match self.id {
+            255 => "NCP".into(),
+            i @ 0..=25 => char::from(b'A' + i).to_string(),
+            i => i.to_string(),
+        }
+    }
+}
+
+/// A DOCSIS 3.1 OFDM downstream, from its OCD and DPDs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfdmChannel {
+    pub id: u8,
+    pub ccc: u8,
+    /// 4096 (50 kHz) or 8192 (25 kHz).
+    pub fft: u16,
+    pub spacing_hz: u32,
+    /// Cyclic prefix and roll-off, samples at 204.8 MHz.
+    pub cyclic_prefix: Option<u16>,
+    pub roll_off: Option<u16>,
+    pub interleaving_depth: Option<u8>,
+    /// Subcarrier 0's centre, Hz.
+    pub zero_hz: u32,
+    /// The lowest and highest subcarrier not excluded, Hz (centres).
+    pub low_hz: u32,
+    pub high_hz: u32,
+    /// Subcarriers not excluded; those excluded between the edges (notches);
+    /// continuous pilots.
+    pub active: usize,
+    pub notched: usize,
+    pub pilots: usize,
+    /// The PLC's lowest subcarrier, Hz.
+    pub plc_hz: Option<u32>,
+    pub primary: Option<bool>,
+    pub profiles: Vec<OfdmProfile>,
+}
+
+impl OfdmChannel {
+    /// The occupied width, Hz (edge subcarrier to edge subcarrier).
+    pub fn width_hz(&self) -> u32 {
+        self.high_hz.saturating_sub(self.low_hz) + self.spacing_hz
+    }
+
+    /// The symbol's length with its cyclic prefix, s.
+    pub fn symbol_s(&self) -> f64 {
+        (f64::from(self.fft) + f64::from(self.cyclic_prefix.unwrap_or(0))) / OFDM_FS
+    }
+}
+
+/// An OCD as read.
+#[derive(Debug, Clone)]
+struct Ocd {
+    ccc: u8,
+    fft: u16,
+    cyclic_prefix: Option<u16>,
+    roll_off: Option<u16>,
+    interleaving_depth: Option<u8>,
+    zero_hz: u32,
+    uses: Vec<Use>,
+    primary: Option<bool>,
+}
+
+/// A DPD as read: each subcarrier's modulation code (0xFF: the default's),
+/// and the default.
+#[derive(Debug, Clone)]
+struct Dpd {
+    ccc: u8,
+    codes: Vec<u8>,
+    default: Option<u8>,
+}
+
+/// The subcarriers a subcarrier assignment (OCD and DPD TLV 5) names: its
+/// first byte's top two bits the kind (0 a range, 1 a range taking every
+/// other, 2 a list), then two 16-bit indices or the list.
+fn assigned(v: &[u8]) -> Vec<usize> {
+    let ix = |i: usize| usize::from(u16::from_be_bytes([v[i], v[i + 1]]) & 0x1FFF);
+    match v[0] >> 6 {
+        0 | 1 if v.len() >= 5 => {
+            let step = if v[0] >> 6 == 1 { 2 } else { 1 };
+            (ix(1)..=ix(3)).step_by(step).collect()
+        }
+        2 => (1..v.len().saturating_sub(1)).step_by(2).map(ix).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// A snapshot of what has been read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DocsisReport {
@@ -186,10 +317,15 @@ pub struct DocsisReport {
     pub max_version: u8,
     pub upstreams: Vec<Upstream>,
     pub mdd: Option<Mdd>,
+    /// DOCSIS 3.1 OFDM downstreams (OCD, with their DPDs), by id.
+    pub ofdm: Vec<OfdmChannel>,
     /// The share of the channel's bytes that are MAC frames, not stuffing
     /// (or null packets): the downstream's load, 0 to 1.
     pub load: f64,
 }
+
+/// The parts of a multipart message in hand, by number.
+type Parts = Vec<Option<Vec<u8>>>;
 
 /// The reader: fed PID 0x1FFE's payloads.
 #[derive(Default)]
@@ -207,6 +343,10 @@ pub struct Docsis {
     messages: BTreeMap<u8, u64>,
     upstreams: BTreeMap<u8, Upstream>,
     sids: BTreeMap<u8, BTreeSet<u16>>,
+    ocd: BTreeMap<u8, Ocd>,
+    dpd: BTreeMap<(u8, u8), Dpd>,
+    /// Parts of multipart messages: (type, the fixed bytes) to the parts' TLVs.
+    parts: BTreeMap<(u8, Vec<u8>), Parts>,
 }
 
 /// Reads a run of TLVs: (type, value).
@@ -354,8 +494,231 @@ impl Docsis {
             2 | 29 | 35 | 51 => self.ucd(t, pl),
             3 => self.map(pl),
             33 => self.mdd(pl),
+            49 => {
+                if let Some((fixed, t)) = self.whole(t, b[17], b[19], pl, 2) {
+                    self.ocd(&fixed, &t);
+                }
+            }
+            50 => {
+                if let Some((fixed, t)) = self.whole(t, b[17], b[19], pl, 3) {
+                    self.dpd(&fixed, &t);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// A message's fixed bytes and its TLVs, once all its parts are in: a
+    /// version 5 message's multipart byte holds the last part's number (high
+    /// four bits) and this part's (low).
+    fn whole(
+        &mut self,
+        t: u8,
+        version: u8,
+        multipart: u8,
+        pl: &[u8],
+        fixed: usize,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        // OCD and DPD are DOCSIS 3.1's, always version 5: an older version
+        // is a misread header.
+        if pl.len() < fixed || version < 5 {
+            return None;
+        }
+        let (head, tlv) = pl.split_at(fixed);
+        let (last, this) = (usize::from(multipart >> 4), usize::from(multipart & 0x0F));
+        if multipart == 0 {
+            return Some((head.to_vec(), tlv.to_vec()));
+        }
+        if this > last {
+            return None;
+        }
+        let slot = self.parts.entry((t, head.to_vec())).or_default();
+        if slot.len() != last + 1 {
+            *slot = vec![None; last + 1];
+        }
+        slot[this] = Some(tlv.to_vec());
+        if slot.iter().all(Option::is_some) {
+            let all = self.parts.remove(&(t, head.to_vec()))?;
+            Some((head.to_vec(), all.into_iter().flatten().flatten().collect()))
+        } else {
+            None
+        }
+    }
+
+    /// Channel id, configuration change count, then TLVs: 0 the FFT size (0
+    /// 4K, 1 8K), 1 the cyclic prefix and 2 the roll-off (codes, below), 3
+    /// subcarrier 0's frequency (Hz), 4 the time interleaving depth, 5 a
+    /// subcarrier assignment (its first byte's low five bits the use: 1
+    /// continuous pilots, 16 excluded, 20 the PLC), 6 primary capable.
+    fn ocd(&mut self, head: &[u8], tlv: &[u8]) {
+        let (id, ccc) = (head[0], head[1]);
+        let mut o = Ocd {
+            ccc,
+            fft: 4096,
+            cyclic_prefix: None,
+            roll_off: None,
+            interleaving_depth: None,
+            zero_hz: 0,
+            uses: Vec::new(),
+            primary: None,
+        };
+        let mut marks = Vec::new();
+        for (t, v) in tlvs(tlv) {
+            match (t, v.first()) {
+                (0, Some(&x)) => o.fft = if x == 1 { 8192 } else { 4096 },
+                (1, Some(&x)) => {
+                    o.cyclic_prefix = [192, 256, 512, 768, 1024].get(usize::from(x)).copied()
+                }
+                (2, Some(&x)) => o.roll_off = [0, 64, 128, 192, 256].get(usize::from(x)).copied(),
+                (3, Some(_)) if v.len() == 4 => o.zero_hz = be32(v),
+                (4, Some(&x)) => o.interleaving_depth = Some(x),
+                (5, Some(&x)) => {
+                    let u = match x & 0x1F {
+                        1 => Use::Pilot,
+                        16 => Use::Excluded,
+                        20 => Use::Plc,
+                        _ => continue,
+                    };
+                    marks.push((u, assigned(v)));
+                }
+                (6, Some(&x)) => o.primary = Some(x == 1),
+                _ => {}
+            }
+        }
+        o.uses = vec![Use::Data; usize::from(o.fft)];
+        for (u, ix) in marks {
+            for i in ix {
+                if let Some(s) = o.uses.get_mut(i) {
+                    *s = u;
+                }
+            }
+        }
+        self.ocd.insert(id, o);
+    }
+
+    /// Channel id, profile id, configuration change count, then TLVs: 5 a
+    /// subcarrier assignment (first byte: bit 5 set for the default, the low
+    /// four bits the modulation code), 6 (a 16-bit length) a vector: a
+    /// 13-bit first subcarrier, then a code a nibble, high nibble first.
+    fn dpd(&mut self, head: &[u8], tlv: &[u8]) {
+        let (id, profile, ccc) = (head[0], head[1], head[2]);
+        let mut d = Dpd {
+            ccc,
+            codes: vec![0xFF; 8192],
+            default: None,
+        };
+        let mut i = 0;
+        while i + 2 <= tlv.len() {
+            let t = tlv[i];
+            let (l, at) = if t == 6 {
+                if i + 3 > tlv.len() {
+                    break;
+                }
+                (
+                    usize::from(u16::from_be_bytes([tlv[i + 1], tlv[i + 2]])),
+                    i + 3,
+                )
+            } else {
+                (usize::from(tlv[i + 1]), i + 2)
+            };
+            let v = &tlv[at..(at + l).min(tlv.len())];
+            i = at + l;
+            match t {
+                5 if !v.is_empty() => {
+                    let code = v[0] & 0x0F;
+                    if v[0] & 0x20 != 0 {
+                        d.default = Some(code);
+                    } else {
+                        for k in assigned(v) {
+                            if let Some(c) = d.codes.get_mut(k) {
+                                *c = code;
+                            }
+                        }
+                    }
+                }
+                6 if v.len() >= 2 => {
+                    let start = usize::from(u16::from_be_bytes([v[0], v[1]]) & 0x1FFF);
+                    let odd = v[0] & 0x80 != 0;
+                    let n = 2 * (v.len() - 2) - usize::from(odd);
+                    for k in 0..n {
+                        let byte = v[2 + k / 2];
+                        let code = if k % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                        if let Some(c) = d.codes.get_mut(start + k) {
+                            *c = code;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.dpd.insert((id, profile), d);
+    }
+
+    /// The OFDM channels known, with their profiles evaluated over the OCD's
+    /// data subcarriers.
+    fn ofdm(&self) -> Vec<OfdmChannel> {
+        self.ocd
+            .iter()
+            .map(|(&id, o)| {
+                let spacing_hz = if o.fft == 8192 { 25_000 } else { 50_000 };
+                let at = |i: usize| o.zero_hz + spacing_hz * i as u32;
+                let on: Vec<usize> = (0..o.uses.len())
+                    .filter(|&i| o.uses[i] != Use::Excluded)
+                    .collect();
+                let (lo, hi) = (
+                    on.first().copied().unwrap_or(0),
+                    on.last().copied().unwrap_or(0),
+                );
+                let count = |u: Use| o.uses.iter().filter(|&&x| x == u).count();
+                let notched = (lo..=hi).filter(|&i| o.uses[i] == Use::Excluded).count();
+                let mut c = OfdmChannel {
+                    id,
+                    ccc: o.ccc,
+                    fft: o.fft,
+                    spacing_hz,
+                    cyclic_prefix: o.cyclic_prefix,
+                    roll_off: o.roll_off,
+                    interleaving_depth: o.interleaving_depth,
+                    zero_hz: o.zero_hz,
+                    low_hz: at(lo),
+                    high_hz: at(hi),
+                    active: on.len(),
+                    notched: if on.is_empty() { 0 } else { notched },
+                    pilots: count(Use::Pilot),
+                    plc_hz: o.uses.iter().position(|&u| u == Use::Plc).map(at),
+                    primary: o.primary,
+                    profiles: Vec::new(),
+                };
+                for (&(_, p), d) in self.dpd.range((id, 0)..=(id, 255)) {
+                    let mut hist = BTreeMap::<u8, usize>::new();
+                    for (i, &u) in o.uses.iter().enumerate() {
+                        if u != Use::Data {
+                            continue;
+                        }
+                        let code = match d.codes[i] {
+                            0xFF => d.default,
+                            x => Some(x),
+                        };
+                        // Codes 2, 4, 6, … are QPSK, 16-QAM, 64-QAM, …: the
+                        // code is the bits; 1 (a pilot in a vector) and the
+                        // reserved odd codes below 7 carry none.
+                        if let Some(x @ (0 | 2 | 4 | 6..=14)) = code {
+                            *hist.entry(x).or_default() += 1;
+                        }
+                    }
+                    let n: usize = hist.values().sum();
+                    let bits: usize = hist.iter().map(|(&b, &k)| usize::from(b) * k).sum();
+                    c.profiles.push(OfdmProfile {
+                        id: p,
+                        ccc: d.ccc,
+                        loading: hist.into_iter().rev().collect(),
+                        mean_bits: if n > 0 { bits as f64 / n as f64 } else { 0.0 },
+                        gross_bps: bits as f64 / c.symbol_s(),
+                    });
+                }
+                c
+            })
+            .collect()
     }
 
     fn upstream(&mut self, id: u8) -> &mut Upstream {
@@ -493,6 +856,9 @@ impl Docsis {
                                 };
                             }
                             (4, Some(&x)) => c.primary = x & 1 != 0,
+                            // OFDM PLC parameters: an OFDM channel, whose
+                            // frequency is its PLC's.
+                            (7, Some(_)) => c.qam = "OFDM",
                             _ => {}
                         }
                     }
@@ -537,6 +903,7 @@ impl Docsis {
             .map(|(&t, &n)| (t, message_name(t), n))
             .collect();
         r.upstreams = self.upstreams.values().cloned().collect();
+        r.ofdm = self.ofdm();
         r.upstreams
             .sort_by_key(|u| (u.freq_hz == 0, u.freq_hz, u.id));
         let capacity = channel_packets as f64 * 184.0;
@@ -574,11 +941,16 @@ mod tests {
 
     /// A management message of `t` with `payload`, as a MAC frame.
     fn mgmt(t: u8, version: u8, payload: &[u8]) -> Vec<u8> {
+        mgmt_part(t, version, 0, payload)
+    }
+
+    /// … with the multipart byte (version 5) `mp`.
+    fn mgmt_part(t: u8, version: u8, mp: u8, payload: &[u8]) -> Vec<u8> {
         let mut b = vec![0x01, 0xE0, 0x2F, 0, 0, 1]; // a DOCSIS multicast DA
         b.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]); // the CMTS
         // The LLC length: from DSAP to the end of the payload.
         b.extend_from_slice(&(6 + payload.len() as u16).to_be_bytes());
-        b.extend_from_slice(&[0, 0, 3, version, t, 0]);
+        b.extend_from_slice(&[0, 0, 3, version, t, mp]);
         b.extend_from_slice(payload);
         b.extend_from_slice(&[0; 4]); // CRC-32 (not checked)
         frame(0xC2, &[], &b)
@@ -642,6 +1014,11 @@ mod tests {
             c.extend(tlv(4, &[1]));
             mdd.extend(tlv(1, &c));
         }
+        // An OFDM channel: its PLC's frequency and the PLC parameters.
+        let mut c = tlv(1, &[33]);
+        c.extend(tlv(2, &790_000_000u32.to_be_bytes()));
+        c.extend(tlv(7, &[0x11]));
+        mdd.extend(tlv(1, &c));
         mdd.extend(tlv(5, &tlv(1, &[3])));
         mdd.extend(tlv(6, &[0]));
         mdd.extend(tlv(7, &tlv(1, &[3])));
@@ -681,8 +1058,9 @@ mod tests {
         assert_eq!(u.sids_granted, 2);
         let m = r.mdd.unwrap();
         assert_eq!(m.this_channel, 2);
-        assert_eq!(m.downstreams.len(), 2);
+        assert_eq!(m.downstreams.len(), 3);
         assert_eq!(m.downstreams[1].freq_hz, 170_000_000);
+        assert_eq!((m.downstreams[2].id, m.downstreams[2].qam), (33, "OFDM"));
         assert_eq!(
             (m.downstreams[0].qam, m.downstreams[0].annex),
             ("64-QAM", 'A')
@@ -693,6 +1071,90 @@ mod tests {
         assert_eq!(m.upstream_ids, [3]);
         // Half the packets were null packets: the load is under a half.
         assert!(r.load > 0.2 && r.load < 0.5, "{}", r.load);
+    }
+
+    #[test]
+    fn an_ofdm_channel_and_its_profiles_are_read() {
+        let range = |first: u8, a: u16, b: u16| {
+            let mut v = vec![first];
+            v.extend_from_slice(&a.to_be_bytes());
+            v.extend_from_slice(&b.to_be_bytes());
+            v
+        };
+        let list = |first: u8, ix: &[u16]| {
+            let mut v = vec![first];
+            for i in ix {
+                v.extend_from_slice(&i.to_be_bytes());
+            }
+            v
+        };
+        // OCD of channel 33: 4K, a 256-sample prefix, the edges and a notch
+        // of three excluded, four continuous pilots, the PLC at 1800–1807.
+        let mut ocd = Vec::new();
+        ocd.extend(tlv(0, &[0]));
+        ocd.extend(tlv(1, &[1]));
+        ocd.extend(tlv(2, &[1]));
+        ocd.extend(tlv(3, &700_000_000u32.to_be_bytes()));
+        ocd.extend(tlv(4, &[16]));
+        ocd.extend(tlv(5, &range(16, 0, 147)));
+        ocd.extend(tlv(5, &range(16, 3948, 4095)));
+        ocd.extend(tlv(5, &list(0x80 | 16, &[2000, 2001, 2002])));
+        ocd.extend(tlv(5, &list(0x80 | 1, &[200, 1000, 3000, 3900])));
+        ocd.extend(tlv(5, &range(20, 1800, 1807)));
+        ocd.extend(tlv(6, &[1]));
+        // Profile A: 4096-QAM by default, 1024-QAM over 148–500, and a
+        // vector of three from 3900 (a pilot, then two at 256-QAM).
+        let mut dpd = vec![33, 0, 4];
+        dpd.extend(tlv(5, &range(0x20 | 12, 0, 4095)));
+        dpd.extend(tlv(5, &range(10, 148, 500)));
+        dpd.extend_from_slice(&[6, 0, 4, 0x80 | (3900 >> 8) as u8, (3900 & 0xFF) as u8]);
+        dpd.extend_from_slice(&[0x18, 0x80]);
+        // The OCD in two parts (version 5, multipart 0x10 and 0x11).
+        let cut = ocd.len() / 2;
+        let mut p0 = vec![33, 7];
+        p0.extend_from_slice(&ocd[..cut]);
+        let mut p1 = vec![33, 7];
+        p1.extend_from_slice(&ocd[cut..]);
+        let mut stream = Vec::new();
+        let mut starts = Vec::new();
+        for f in [
+            mgmt_part(49, 5, 0x10, &p0),
+            mgmt_part(50, 5, 0, &dpd),
+            mgmt_part(49, 5, 0x11, &p1),
+        ] {
+            starts.push(stream.len());
+            stream.extend(f);
+        }
+        let pk = packets(&stream, &starts);
+        let mut d = Docsis::new();
+        for (pusi, p) in &pk {
+            d.push(*pusi, p);
+        }
+        let r = d.report(pk.len() as u64);
+        assert_eq!(r.max_version, 5);
+        let [c] = &r.ofdm[..] else {
+            panic!("{:?}", r.ofdm)
+        };
+        assert_eq!((c.id, c.ccc, c.fft, c.spacing_hz), (33, 7, 4096, 50_000));
+        assert_eq!((c.cyclic_prefix, c.roll_off), (Some(256), Some(64)));
+        assert_eq!(c.interleaving_depth, Some(16));
+        assert_eq!((c.low_hz, c.high_hz), (707_400_000, 897_350_000));
+        assert_eq!(c.width_hz(), 190_000_000);
+        assert_eq!((c.active, c.notched, c.pilots), (3797, 3, 4));
+        assert_eq!(c.plc_hz, Some(790_000_000));
+        assert_eq!(c.primary, Some(true));
+        let [a] = &c.profiles[..] else {
+            panic!("{:?}", c.profiles)
+        };
+        assert_eq!(a.name(), "A");
+        assert_eq!(a.loading, [(12, 3431), (10, 352), (8, 2)]);
+        let bits = 3431.0 * 12.0 + 352.0 * 10.0 + 16.0;
+        assert!(
+            (a.gross_bps - bits / 21.25e-6).abs() < 1.0,
+            "{}",
+            a.gross_bps
+        );
+        assert!((a.mean_bits - bits / 3785.0).abs() < 1e-9);
     }
 
     #[test]

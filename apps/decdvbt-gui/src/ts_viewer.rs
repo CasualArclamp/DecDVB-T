@@ -430,10 +430,17 @@ fn docsis_tab(ui: &mut Ui, view: &TsView) {
                     ui.label(c.id.to_string());
                     ui.label(format!("{:.3}", f64::from(c.freq_hz) / 1e6));
                     ui.label(c.qam);
-                    ui.label(c.annex.to_string());
+                    ui.label(if c.qam == "OFDM" {
+                        "–".to_string()
+                    } else {
+                        c.annex.to_string()
+                    });
                     let mut note = Vec::new();
                     if c.primary {
                         note.push("primary capable");
+                    }
+                    if c.qam == "OFDM" {
+                        note.push("DOCSIS 3.1, frequency of its PLC");
                     }
                     if c.id == m.this_channel {
                         note.push("this one");
@@ -442,6 +449,80 @@ fn docsis_tab(ui: &mut Ui, view: &TsView) {
                     ui.end_row();
                 }
             });
+    }
+    if !d.ofdm.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("OFDM downstreams, DOCSIS 3.1 ({})", d.ofdm.len())).strong(),
+        );
+        let opt = |v: Option<u16>| v.map_or("?".into(), |n| n.to_string());
+        egui::Grid::new("docsis_ofdm")
+            .striped(true)
+            .spacing([14.0, 2.0])
+            .show(ui, |ui| {
+                for h in [
+                    "id", "MHz", "width", "FFT", "prefix", "roll-off", "PLC MHz", "pilots",
+                    "notched", "",
+                ] {
+                    ui.label(RichText::new(h).weak());
+                }
+                ui.end_row();
+                for c in &d.ofdm {
+                    ui.label(c.id.to_string());
+                    ui.label(format!(
+                        "{:.3}–{:.3}",
+                        f64::from(c.low_hz) / 1e6,
+                        f64::from(c.high_hz) / 1e6
+                    ));
+                    ui.label(format!("{:.1} MHz", f64::from(c.width_hz()) / 1e6));
+                    ui.label(format!("{}K, {} kHz", c.fft / 1024, c.spacing_hz / 1000));
+                    ui.label(opt(c.cyclic_prefix));
+                    ui.label(opt(c.roll_off));
+                    ui.label(
+                        c.plc_hz
+                            .map_or("?".into(), |f| format!("{:.3}", f64::from(f) / 1e6)),
+                    );
+                    ui.label(c.pilots.to_string());
+                    ui.label(c.notched.to_string());
+                    ui.label(if c.primary == Some(true) {
+                        "primary capable"
+                    } else {
+                        ""
+                    });
+                    ui.end_row();
+                }
+            });
+        if d.ofdm.iter().any(|c| !c.profiles.is_empty()) {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Profiles (bit loading of the data subcarriers)").strong());
+            egui::Grid::new("docsis_profiles")
+                .striped(true)
+                .spacing([14.0, 2.0])
+                .show(ui, |ui| {
+                    for h in ["channel", "profile", "bits", "gross", "loading"] {
+                        ui.label(RichText::new(h).weak());
+                    }
+                    ui.end_row();
+                    for c in &d.ofdm {
+                        for p in &c.profiles {
+                            ui.label(c.id.to_string());
+                            ui.label(p.name());
+                            ui.label(format!("{:.2}", p.mean_bits));
+                            ui.label(format!("{:.0} Mb/s", p.gross_bps / 1e6));
+                            ui.label(
+                                p.loading
+                                    .iter()
+                                    .map(|&(b, n)| {
+                                        format!("{n} {}", decdvbt_ts::docsis::loading_name(b))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            );
+                            ui.end_row();
+                        }
+                    }
+                });
+        }
     }
     if !d.upstreams.is_empty() {
         ui.add_space(6.0);

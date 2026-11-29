@@ -423,5 +423,26 @@ third of the data frames encrypted. `decode` prints it; the GUI's transport
 stream window has a DOCSIS tab (and shows it in place of the empty service
 list), and the card says the channel is cable internet.
 
+**DOCSIS 3.1 OCD/DPD (2026-11-29).** An OFDM downstream is announced on the
+SC-QAM channels of its MAC domain too: the MDD marks it (its list entry has
+OFDM PLC parameters, sub-TLV 7, and its frequency is the PLC's), the OCD
+gives its layout and each DPD one profile's bit loading. Read (the encodings
+as Wireshark's DOCSIS dissector has them, MULPI 3.1 not at hand): the OCD's
+FFT size (4K at 50 kHz, 8K at 25 kHz), cyclic prefix and roll-off (as
+samples at 204.8 MHz), subcarrier 0's frequency, the interleaving depth, the
+subcarrier assignments (ranges, every-other ranges and lists) of the
+excluded subcarriers, the continuous pilots and the PLC, primary
+capability. From these: the occupied band (lowest to highest subcarrier
+not excluded), the notches inside it, the PLC's frequency. A DPD's
+assignments (TLV 5, a default or specific ranges and lists) and vectors (TLV
+6, a 16-bit length, a nibble a subcarrier) give each data subcarrier its
+modulation code, which is its bits (2 QPSK … 14 16384-QAM); a profile's
+loading, mean bits and gross rate (bits a symbol over the symbol with its
+prefix, before LDPC and the scattered pilots) follow. Version 5 messages in
+parts (the multipart byte: last part's number high, this part's low) are put
+together; an OCD or DPD of an older version is taken for a misread header
+and dropped. Tested on constructed messages only: the live network carries
+no OFDM channel (its MDD lists 12 SC-QAM downstreams, management version 4).
+
 Not yet: the GUI's NIT hint only from NITs seen in this run (not kept
-between runs); DOCSIS 3.1's OFDM channels (OCD/DPD are named, not read).
+between runs).

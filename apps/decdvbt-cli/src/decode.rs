@@ -881,17 +881,57 @@ fn docsis(d: &decdvbt_ts::docsis::DocsisReport) {
         );
         for c in &m.downstreams {
             println!(
-                "    downstream {:>3}  {:8.3} MHz  {} annex {}{}{}",
+                "    downstream {:>3}  {:8.3} MHz  {}{}{}",
                 c.id,
                 f64::from(c.freq_hz) / 1e6,
-                c.qam,
-                c.annex,
+                if c.qam == "OFDM" {
+                    "OFDM (DOCSIS 3.1), PLC here".to_string()
+                } else {
+                    format!("{} annex {}", c.qam, c.annex)
+                },
                 if c.primary { ", primary capable" } else { "" },
                 if c.id == m.this_channel {
                     "  <- this one"
                 } else {
                     ""
                 }
+            );
+        }
+    }
+    for c in &d.ofdm {
+        println!(
+            "    OFDM downstream {:>3}  {:.3}–{:.3} MHz ({:.1} MHz), {}K FFT ({} kHz), \
+             cyclic prefix {}, roll-off {}, interleaving {}, PLC {}, {} pilots, {} notched{}",
+            c.id,
+            f64::from(c.low_hz) / 1e6,
+            f64::from(c.high_hz) / 1e6,
+            f64::from(c.width_hz()) / 1e6,
+            c.fft / 1024,
+            c.spacing_hz / 1000,
+            c.cyclic_prefix.map_or("?".into(), |n| format!("{n}")),
+            c.roll_off.map_or("?".into(), |n| format!("{n}")),
+            c.interleaving_depth.map_or("?".into(), |n| format!("{n}")),
+            c.plc_hz
+                .map_or("?".into(), |f| format!("{:.3} MHz", f64::from(f) / 1e6)),
+            c.pilots,
+            c.notched,
+            match c.primary {
+                Some(true) => ", primary capable",
+                _ => "",
+            }
+        );
+        for p in &c.profiles {
+            let load: Vec<String> = p
+                .loading
+                .iter()
+                .map(|&(b, n)| format!("{n}×{}", decdvbt_ts::docsis::loading_name(b)))
+                .collect();
+            println!(
+                "      profile {:>3}  {:.2} bits/subcarrier, {:.0} Mb/s gross  ({})",
+                p.name(),
+                p.mean_bits,
+                p.gross_bps / 1e6,
+                load.join(", ")
             );
         }
     }

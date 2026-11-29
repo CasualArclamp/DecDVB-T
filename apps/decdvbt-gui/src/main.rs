@@ -2475,14 +2475,23 @@ impl App {
             .filter(|_| self.decode)
             .map(|d| {
                 format!(
-                    "Cable internet (DOCSIS{}): {}, {} upstream(s), load {:.0} %. \
+                    "Cable internet (DOCSIS{}): {}{}, {} upstream(s), load {:.0} %. \
                      No TV services; the transport stream window's DOCSIS tab has its network.",
-                    if d.max_version >= 4 { " 3.x" } else { "" },
+                    match d.max_version {
+                        5.. => " 3.1",
+                        4 => " 3.0",
+                        _ => "",
+                    },
                     d.mdd
                         .as_ref()
                         .map_or("downstreams not announced yet".into(), |m| {
                             format!("{} downstream(s)", m.downstreams.len())
                         }),
+                    if d.ofdm.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} OFDM", d.ofdm.len())
+                    },
                     d.upstreams.len(),
                     100.0 * d.load
                 )
