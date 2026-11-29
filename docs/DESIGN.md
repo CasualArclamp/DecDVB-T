@@ -396,5 +396,32 @@ rate and baseband filter, with dropped buffers counted); `decdvbt-rx` example
   product): 99 → 29 % of a core at 10 MS/s. A test decodes the TX's own cs8
   bytes with the receiver.
 
-Not yet: the DOCSIS MAC layer (out of scope), the GUI's NIT hint only from
-NITs seen in this run (not kept between runs).
+**DOCSIS metadata (2026-11-29).** A DOCSIS downstream (cable internet) is
+J.83 Annex A like DVB-C, so the receiver decodes its transport stream; PID
+0x1FFE carries its MAC frames (`decdvbt-ts::docsis`, read by `TsAnalyser`,
+`TsReport::docsis`). **Network metadata only**: the user data is never opened,
+and what identifies a modem (its MAC address in RNG-RSP, the service ids in
+MAP) is only ever counted. Read: SYNC, UCD (each upstream's frequency,
+symbol rate, mini-slot, burst modulations), MAP (the share of an upstream
+granted for data, and how many service ids were), MDD (the MAC domain's
+downstream list with frequency, QAM, annex and primary capability, its
+upstreams, the IP provisioning mode, early authentication), and of the
+user data only how many frames and bytes there were, how many carry the
+privacy element (BPI+) and a DSID. The load is the share of the channel's
+clean payload bytes that are not stuffing (whole frames would undercount: a
+long data frame spans eight packets, and one bad packet loses it).
+
+Checked on the live feed's 162 MHz downstream: the HCS is CRC-16/X.25 (it
+matched 4917 of 5086 headers; the rest were in RS blocks that did not
+correct), the LLC length is the management body's length less 18 bytes in
+every one of 8645 messages (a second check besides the HCS: the search a
+byte at a time through damaged stretches passes the HCS by chance once in
+65 536). What it says: DOCSIS 3.0, 12 downstreams 162–250 MHz (64-QAM, annex
+A, all primary capable), 8 upstreams 31.4–57 MHz at 2.56 MBd QPSK, 5–15 % of
+their mini-slots granted for data, IPv4 only, about 30 % downstream load, a
+third of the data frames encrypted. `decode` prints it; the GUI's transport
+stream window has a DOCSIS tab (and shows it in place of the empty service
+list), and the card says the channel is cable internet.
+
+Not yet: the GUI's NIT hint only from NITs seen in this run (not kept
+between runs); DOCSIS 3.1's OFDM channels (OCD/DPD are named, not read).

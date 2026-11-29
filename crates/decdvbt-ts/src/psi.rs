@@ -439,6 +439,8 @@ pub struct TsReport {
     /// The offset from UTC the TOT gives for the stream's region.
     pub local_time: Option<LocalTime>,
     pub bad_sections: u64,
+    /// A DOCSIS downstream's network metadata, when PID 0x1FFE carries one.
+    pub docsis: Option<crate::docsis::DocsisReport>,
 }
 
 /// Watches a transport stream: PID counts, continuity, and the PSI/SI.
@@ -470,6 +472,8 @@ pub struct TsAnalyser {
     /// The original network id, from the SDT.
     pub original_network_id: Option<u16>,
     pub bad_sections: u64,
+    /// The DOCSIS MAC frames on PID 0x1FFE, once one has come.
+    docsis: Option<crate::docsis::Docsis>,
     // Rate window: signal seconds, and packet counts at its start.
     win_secs: f64,
     win_start: BTreeMap<u16, u64>,
@@ -495,6 +499,11 @@ impl TsAnalyser {
         st.packets += 1;
         if tei {
             st.errors += 1;
+            if pid == crate::docsis::PID_DOCSIS
+                && let Some(d) = self.docsis.as_mut()
+            {
+                d.lost();
+            }
             return; // nothing in it can be trusted
         }
         if scrambling != 0 {
@@ -531,6 +540,12 @@ impl TsAnalyser {
         let payload = &p[at..];
         if pusi && payload.len() >= 4 && payload[..3] == [0, 0, 1] {
             st.pes_stream_id = Some(payload[3]);
+        }
+        if pid == crate::docsis::PID_DOCSIS {
+            self.docsis
+                .get_or_insert_with(crate::docsis::Docsis::new)
+                .push(pusi, payload);
+            return;
         }
         let is_si = matches!(
             pid,
@@ -914,6 +929,7 @@ impl TsAnalyser {
             0x0013 => return ("RST".into(), None),
             PID_TDT => return ("TDT / TOT".into(), None),
             PID_NULL => return ("null (stuffing)".into(), None),
+            crate::docsis::PID_DOCSIS => return ("DOCSIS MAC frames".into(), None),
             _ => {}
         }
         if let Some(&n) = self.pmt_pids.get(&pid) {
@@ -1014,6 +1030,17 @@ impl TsAnalyser {
             utc_unix: self.utc_unix,
             local_time: self.local_time,
             bad_sections: self.bad_sections,
+            // The load against the packets that came through clean on the
+            // MAC frames' PID and as stuffing: packets flagged as errors
+            // (before a lock, say) carry nothing of the channel's.
+            docsis: self.docsis.as_ref().map(|d| {
+                let clean = |pid: u16| {
+                    self.pids
+                        .get(&pid)
+                        .map_or(0, |s| s.packets.saturating_sub(s.errors))
+                };
+                d.report(clean(crate::docsis::PID_DOCSIS) + clean(PID_NULL))
+            }),
         }
     }
 }

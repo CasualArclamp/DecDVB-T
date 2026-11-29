@@ -2466,6 +2466,27 @@ impl App {
             }
         }
         let qam = st.and_then(|s| s.qam).filter(|_| carrier);
+        // A DOCSIS downstream has no TV services: say what it is instead.
+        let note = self
+            .ts
+            .report
+            .docsis
+            .as_ref()
+            .filter(|_| self.decode)
+            .map(|d| {
+                format!(
+                    "Cable internet (DOCSIS{}): {}, {} upstream(s), load {:.0} %. \
+                     No TV services; the transport stream window's DOCSIS tab has its network.",
+                    if d.max_version >= 4 { " 3.x" } else { "" },
+                    d.mdd
+                        .as_ref()
+                        .map_or("downstreams not announced yet".into(), |m| {
+                            format!("{} downstream(s)", m.downstreams.len())
+                        }),
+                    d.upstreams.len(),
+                    100.0 * d.load
+                )
+            });
         card::Card {
             standard: Some(card::Standard::DvbC),
             assumed: false,
@@ -2484,7 +2505,7 @@ impl App {
             freq_hz: self.vfo_hz,
             active: self.session.is_some(),
             network: self.network_name(),
-            note: None,
+            note,
         }
     }
 

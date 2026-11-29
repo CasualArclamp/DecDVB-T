@@ -824,6 +824,9 @@ fn summarise(an: &TsAnalyser) {
             println!("  ... and {} more", listed.len() - 40);
         }
     }
+    if let Some(d) = &r.docsis {
+        docsis(d);
+    }
     println!("{} service(s):", r.programmes.len());
     for p in &r.programmes {
         let streams: Vec<String> = p.streams.iter().map(|s| s.describe()).collect();
@@ -837,6 +840,88 @@ fn summarise(an: &TsAnalyser) {
             )),
             streams.join(", "),
             if p.free_ca { "  [scrambled]" } else { "" }
+        );
+    }
+}
+
+/// A DOCSIS downstream's network metadata (cable internet): its channels and
+/// their use. No user data, nothing of a modem.
+fn docsis(d: &decdvbt_ts::docsis::DocsisReport) {
+    println!(
+        "DOCSIS downstream: {} MAC frames ({} lost and found again), load {:.0} %, \
+         management version {}",
+        d.frames,
+        d.resyncs,
+        100.0 * d.load,
+        d.max_version
+    );
+    if d.data_frames > 0 {
+        println!(
+            "  user data: {} frames, {:.1} MB, {:.0} % encrypted (BPI+), {:.0} % with a DSID; not opened",
+            d.data_frames,
+            d.data_bytes as f64 / 1e6,
+            100.0 * d.encrypted_frames as f64 / d.data_frames as f64,
+            100.0 * d.dsid_frames as f64 / d.data_frames as f64
+        );
+    }
+    let msgs: Vec<String> = d
+        .messages
+        .iter()
+        .map(|(t, name, n)| format!("{name} ({t}) {n}"))
+        .collect();
+    println!("  management messages: {}", msgs.join(", "));
+    if let Some(m) = &d.mdd {
+        println!(
+            "  MAC domain (MDD): this is downstream {}, {} downstream(s), upstreams {:?}, IP {}, early authentication {}",
+            m.this_channel,
+            m.downstreams.len(),
+            m.upstream_ids,
+            m.ip_mode.unwrap_or("?"),
+            m.early_auth.map_or("?", |e| if e { "on" } else { "off" })
+        );
+        for c in &m.downstreams {
+            println!(
+                "    downstream {:>3}  {:8.3} MHz  {} annex {}{}{}",
+                c.id,
+                f64::from(c.freq_hz) / 1e6,
+                c.qam,
+                c.annex,
+                if c.primary { ", primary capable" } else { "" },
+                if c.id == m.this_channel {
+                    "  <- this one"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    for u in &d.upstreams {
+        let bursts: Vec<String> = u
+            .bursts
+            .iter()
+            .map(|(i, m)| format!("IUC {i} {m}"))
+            .collect();
+        println!(
+            "    upstream {:>3}  {}  {}  {} MAPs, {:.1} % granted for data, {} service ids granted{}",
+            u.id,
+            if u.freq_hz > 0 {
+                format!("{:8.3} MHz", f64::from(u.freq_hz) / 1e6)
+            } else {
+                "   ? MHz    ".into()
+            },
+            if u.symbol_rate > 0 {
+                format!("{:.2} MBd", f64::from(u.symbol_rate) / 1e6)
+            } else {
+                "? MBd".into()
+            },
+            u.maps,
+            100.0 * u.utilisation(),
+            u.sids_granted,
+            if bursts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", bursts.join(", "))
+            }
         );
     }
 }

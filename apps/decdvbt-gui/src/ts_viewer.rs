@@ -21,6 +21,7 @@ enum Tab {
     Tables,
     Network,
     Stream,
+    Docsis,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ impl TsViewer {
             .default_size([760.0, 520.0])
             .resizable(true)
             .show(ctx, |ui| {
+                let docsis = view.report.docsis.is_some();
                 ui.horizontal(|ui| {
                     for (t, name) in [
                         (Tab::Services, "Services"),
@@ -54,6 +56,10 @@ impl TsViewer {
                         (Tab::Stream, "Stream"),
                     ] {
                         ui.selectable_value(&mut self.tab, t, name);
+                    }
+                    // Only a stream that carries one has the tab.
+                    if docsis {
+                        ui.selectable_value(&mut self.tab, Tab::Docsis, "DOCSIS");
                     }
                 });
                 ui.separator();
@@ -65,6 +71,7 @@ impl TsViewer {
                         Tab::Tables => tables_tab(ui, view),
                         Tab::Network => network_tab(ui, view),
                         Tab::Stream => stream_tab(ui, view),
+                        Tab::Docsis => docsis_tab(ui, view),
                     });
             });
         self.open = open;
@@ -74,7 +81,12 @@ impl TsViewer {
 fn services_tab(ui: &mut Ui, view: &TsView) {
     let r = &*view.report;
     if r.programmes.is_empty() {
-        ui.label(RichText::new("no services yet").weak());
+        // A DOCSIS downstream has none: its network instead.
+        if r.docsis.is_some() {
+            docsis_tab(ui, view);
+        } else {
+            ui.label(RichText::new("no services yet").weak());
+        }
         return;
     }
     for p in services::ordered(r) {
@@ -332,4 +344,136 @@ fn stream_tab(ui: &mut Ui, view: &TsView) {
             row("packets lost before the hub", view.dropped.to_string());
             row("packets lost to the player", view.tap_dropped.to_string());
         });
+}
+
+/// A DOCSIS downstream's network: its channels and their use (the user data
+/// is not opened, and nothing of a modem is shown).
+fn docsis_tab(ui: &mut Ui, view: &TsView) {
+    let Some(d) = view.report.docsis.as_ref() else {
+        ui.label(RichText::new("no DOCSIS on this stream").weak());
+        return;
+    };
+    ui.label(
+        RichText::new(
+            "Cable internet (DOCSIS). Its network as the CMTS announces it to every modem; \
+             the user data is not opened, and modems are only counted.",
+        )
+        .weak(),
+    );
+    ui.add_space(4.0);
+    egui::Grid::new("docsis")
+        .num_columns(2)
+        .spacing([14.0, 3.0])
+        .show(ui, |ui| {
+            let mut row = |k: &str, v: String| {
+                ui.label(RichText::new(k).weak());
+                ui.label(v);
+                ui.end_row();
+            };
+            row(
+                "MAC frames",
+                format!("{} ({} times lost and found again)", d.frames, d.resyncs),
+            );
+            row("downstream load", format!("{:.0} %", 100.0 * d.load));
+            if d.data_frames > 0 {
+                let pct = |n: u64| 100.0 * n as f64 / d.data_frames as f64;
+                row(
+                    "user data",
+                    format!(
+                        "{} frames, {:.1} MB, {:.0} % encrypted (BPI+), {:.0} % with a DSID",
+                        d.data_frames,
+                        d.data_bytes as f64 / 1e6,
+                        pct(d.encrypted_frames),
+                        pct(d.dsid_frames)
+                    ),
+                );
+            }
+            row(
+                "management version",
+                match d.max_version {
+                    1 => "1 (DOCSIS 1.x messages)".into(),
+                    4 => "4 (DOCSIS 3.0)".into(),
+                    5 => "5 (DOCSIS 3.1)".into(),
+                    v => v.to_string(),
+                },
+            );
+            row(
+                "messages",
+                d.messages
+                    .iter()
+                    .map(|(_, name, n)| format!("{name} {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            if let Some(m) = &d.mdd {
+                row("IP provisioning", m.ip_mode.unwrap_or("?").into());
+                row(
+                    "early authentication",
+                    m.early_auth
+                        .map_or("?", |e| if e { "on" } else { "off" })
+                        .into(),
+                );
+            }
+        });
+    if let Some(m) = &d.mdd {
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Downstreams ({})", m.downstreams.len())).strong());
+        egui::Grid::new("docsis_ds")
+            .striped(true)
+            .spacing([14.0, 2.0])
+            .show(ui, |ui| {
+                for h in ["id", "MHz", "QAM", "annex", ""] {
+                    ui.label(RichText::new(h).weak());
+                }
+                ui.end_row();
+                for c in &m.downstreams {
+                    ui.label(c.id.to_string());
+                    ui.label(format!("{:.3}", f64::from(c.freq_hz) / 1e6));
+                    ui.label(c.qam);
+                    ui.label(c.annex.to_string());
+                    let mut note = Vec::new();
+                    if c.primary {
+                        note.push("primary capable");
+                    }
+                    if c.id == m.this_channel {
+                        note.push("this one");
+                    }
+                    ui.label(note.join(", "));
+                    ui.end_row();
+                }
+            });
+    }
+    if !d.upstreams.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Upstreams ({})", d.upstreams.len())).strong());
+        egui::Grid::new("docsis_us")
+            .striped(true)
+            .spacing([14.0, 2.0])
+            .show(ui, |ui| {
+                for h in ["id", "MHz", "MBd", "bursts", "MAPs", "data", "service ids"] {
+                    ui.label(RichText::new(h).weak());
+                }
+                ui.end_row();
+                for u in &d.upstreams {
+                    ui.label(u.id.to_string());
+                    ui.label(if u.freq_hz > 0 {
+                        format!("{:.3}", f64::from(u.freq_hz) / 1e6)
+                    } else {
+                        "?".into()
+                    });
+                    ui.label(if u.symbol_rate > 0 {
+                        format!("{:.2}", f64::from(u.symbol_rate) / 1e6)
+                    } else {
+                        "?".into()
+                    });
+                    let mut mods: Vec<&str> = u.bursts.iter().map(|b| b.1).collect();
+                    mods.dedup();
+                    ui.label(mods.join(" "));
+                    ui.label(u.maps.to_string());
+                    ui.label(format!("{:.1} %", 100.0 * u.utilisation()));
+                    ui.label(u.sids_granted.to_string());
+                    ui.end_row();
+                }
+            });
+    }
 }
