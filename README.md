@@ -123,6 +123,8 @@ so it runs on the same driver: pick **Airspy R2 / HydraSDR**, or `--radio
 hydrasdr` (the same as `airspy`). The driver recognises it from its firmware
 and sends its 64-bit tuning word; the Airspy's gain presets and options apply
 unchanged. Tested live on an RFOne at 10 MS/s (stream and retuning).
+Firmware 1.0.2 and later use the HydraSDR's own USB ID, `38AF:0001`. Bind
+that ID to WinUSB too. The driver opens both IDs.
 
 **ADALM-PLUTO or Pluto+?** Pick **ADALM-PLUTO / Pluto+**, or `--radio pluto`.
 The driver speaks the Pluto's own IIOD protocol in pure Rust (no libiio, no

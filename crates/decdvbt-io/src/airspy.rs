@@ -3,7 +3,8 @@
 //!
 //! Like the HackRF front end, this speaks the radio's USB vendor protocol
 //! through `nusb` — no libairspy, no libusb, no DLLs. On Windows the Airspy
-//! (VID 1D50, PID 60A1) must be bound to the WinUSB driver (Zadig).
+//! (VID 1D50, PID 60A1; a HydraSDR RFOne on firmware 1.0.2 or later is
+//! 38AF:0001) must be bound to the WinUSB driver (Zadig).
 //!
 //! The protocol, the start sequence, the sample formats and the real-to-IQ
 //! conversion follow libairspy (airspyone_host, BSD-3-Clause, Airspy project:
@@ -49,8 +50,17 @@ use self::convert::RealToIq;
 use self::proto::{Command, Dir, Model, Step};
 use crate::IqSource;
 
-const VID: u16 = 0x1d50;
-const PID: u16 = 0x60a1;
+/// The USB IDs (VID, PID) this driver opens: the Airspy's own, which the
+/// Airspy R2 and Mini and a HydraSDR RFOne before firmware 1.0.2 use, and
+/// the HydraSDR's registered ID from firmware 1.0.2 on (rfone_fw
+/// `m0/usb_descriptor.c`; libhydrasdr `hydrasdr.c`, its device registry).
+/// The vendor protocol is the same under both.
+const USB_IDS: [(u16, u16); 2] = [(0x1d50, 0x60a1), (0x38af, 0x0001)];
+
+/// A device with this USB ID is one this driver opens.
+fn is_supported(vid: u16, pid: u16) -> bool {
+    USB_IDS.contains(&(vid, pid))
+}
 
 /// Converted buffers the reader may queue for the consumer before dropping:
 /// 64 x 131 072 samples is ~0.8 s at 10 MS/s output.
@@ -215,10 +225,11 @@ impl Usb {
     fn open() -> Result<Usb> {
         let info = nusb::list_devices()
             .map_err(|e| Error::Other(format!("Airspy: cannot list USB devices ({e})")))?
-            .find(|d| d.vendor_id() == VID && d.product_id() == PID)
+            .find(|d| is_supported(d.vendor_id(), d.product_id()))
             .ok_or_else(|| {
                 Error::Other(
-                    "no Airspy R2 or HydraSDR found (USB 1D50:60A1). Is it plugged in, not in \
+                    "no Airspy R2 or HydraSDR found (USB 1D50:60A1 or 38AF:0001). Is it plugged \
+                     in, not in \
                      use by another program, and on the WinUSB driver?"
                         .into(),
                 )
@@ -306,7 +317,8 @@ impl Usb {
 /// What the radio says it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AirspyInfo {
-    /// libairspy's board id (0 is an Airspy One/R2/Mini).
+    /// libairspy's board id (0 is an Airspy One/R2/Mini or an early
+    /// HydraSDR, 1 a HydraSDR on firmware 1.0.2 or later).
     pub board_id: u8,
     pub board_name: &'static str,
     /// "Airspy R2", "Airspy Mini" or "HydraSDR RFOne" (see [`proto::Model`]).
@@ -316,10 +328,12 @@ pub struct AirspyInfo {
     pub sample_rates: Vec<u32>,
 }
 
-/// libairspy `airspy_board_id_name`.
+/// libairspy `airspy_board_id_name`; id 1 is the HydraSDR RFOne on
+/// firmware 1.0.2 or later (rfone_fw `common/core.h` `BOARD_ID_HYDRASDR`).
 fn board_name(id: u8) -> &'static str {
     match id {
         0 => "AIRSPY",
+        1 => "HYDRASDR RFONE",
         0xff => "INVALID",
         _ => "UNKNOWN",
     }
@@ -704,6 +718,16 @@ impl Drop for AirspySource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hydrasdrs_registered_usb_id_is_opened() {
+        // Airspy R2/Mini and HydraSDR before firmware 1.0.2.
+        assert!(is_supported(0x1d50, 0x60a1));
+        // HydraSDR RFOne, firmware 1.0.2 on (issue 22).
+        assert!(is_supported(0x38af, 0x0001));
+        assert!(!is_supported(0x1d50, 0x6089), "a HackRF is not one");
+        assert_eq!(board_name(1), "HYDRASDR RFONE");
+    }
 
     #[test]
     fn presets_are_libairspys_tables() {

@@ -37,6 +37,7 @@ mod simple;
 mod source;
 mod t2card;
 mod ts_viewer;
+mod tv_info;
 mod video;
 mod waterfall;
 
