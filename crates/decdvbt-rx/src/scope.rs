@@ -47,6 +47,11 @@ pub struct Scopes {
     pub pilot_mark: Option<f32>,
     /// The symbol's number since the lock.
     pub symbol: u64,
+    /// A DVB-C signal's constellation (once the carrier is in). Its scopes
+    /// are then the matched filter's symbols before the equaliser (`tps`),
+    /// the equaliser's output before the carrier is taken out (`pilots`) and
+    /// the symbols decided on (`data`).
+    pub dvbc: Option<decdvbt_core::dvbc::Qam>,
 }
 
 /// Every `stride`-th of `x`, so that no more than `max` remain.
@@ -75,6 +80,7 @@ pub fn snapshot(
             .map(|(_, &c)| c)
     };
     Scopes {
+        dvbc: None,
         t2_qam: None,
         derotated: false,
         pilot_mark: None,

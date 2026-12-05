@@ -186,9 +186,15 @@ impl BandScan {
 
         if self.strip.is_empty() {
             let msg = if self.running() {
-                "scanning…"
+                "scanning…".to_string()
             } else {
-                "Band scan: press Scan to sweep the band (E5–E12, 21–69)"
+                let (a, b) = (chans[0], chans[chans.len() - 1]);
+                format!(
+                    "Band scan: press Scan to sweep the band ({} channels, {} to {})",
+                    chans.len(),
+                    channel_label(a),
+                    channel_label(b)
+                )
             };
             p.text(
                 rect.center(),
@@ -215,8 +221,17 @@ impl BandScan {
         let y_of =
             |db: f32| plot.bottom() - ((db - dmin) / (dmax - dmin)).clamp(0.0, 1.0) * plot.height();
 
+        // Cable's 94 slots are too narrow for every name ("S21", "162"): one
+        // in `every`, as many as fit side by side, and the current one.
+        let cable = decdvbt_core::channel::plan().is_cable();
+        let every = if cable {
+            ((26.0 / slot_w).ceil() as usize).max(1)
+        } else {
+            1
+        };
         for (n, d) in &self.strip {
             let cur = current == Some(*n);
+            let named = !cable || cur || (slot_of(*n) as usize).is_multiple_of(every);
             let centre = centre_hz(*n).unwrap_or(0.0);
             let half = half_hz(*n);
             let (x0, x1) = (x_of(*n, centre - half), x_of(*n, centre + half));
@@ -252,10 +267,13 @@ impl BandScan {
             ));
             // The number sits on the carrier: above the channel's level.
             let mean = d.iter().sum::<f32>() / d.len() as f32;
+            if !named {
+                continue;
+            }
             p.text(
                 pos2((x0 + x1) / 2.0, rect.top() + 1.0),
                 Align2::CENTER_TOP,
-                if *n < 21 {
+                if cable || *n < 21 {
                     channel_label(*n)
                 } else {
                     format!("{n}")

@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use decdvbt_core::dvbc::{Qam, ROLL_OFF};
 use decdvbt_core::dvbt::{Bandwidth, Mode, Modulation, Rate};
 use decdvbt_core::{Error, Result};
 use decdvbt_mod::t2::T2Config;
@@ -33,6 +34,36 @@ impl TxRate {
             TxRate::Native => (bandwidth.sample_rate_hz().round() as u32).max(RADIO_MIN_HZ),
             TxRate::Fixed(hz) => hz,
         }
+    }
+}
+
+/// A DVB-C transmission (EN 300 429): one QAM carrier, made at the radio's
+/// rate itself (no resampler).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DvbcTx {
+    pub qam: Qam,
+    /// Symbol rate, Bd (6.9 MBd is a cable network's usual).
+    pub symbol_rate: f64,
+}
+
+impl DvbcTx {
+    /// The width the carrier fills, Hz: the symbol rate times 1 + α.
+    pub fn occupied_hz(&self) -> f64 {
+        self.symbol_rate * (1.0 + ROLL_OFF)
+    }
+
+    /// The radio rate `TxRate::Native` means: the lowest of the usual ones
+    /// with a quarter to spare over the occupied width (10 MS/s for 6.9 MBd,
+    /// 5 for 3.45, 4 for 1.74), so the DAC's images sit clear of it.
+    pub fn native_hz(&self) -> u32 {
+        const RATES: [u32; 7] = [
+            2_000_000, 4_000_000, 5_000_000, 8_000_000, 10_000_000, 16_000_000, 20_000_000,
+        ];
+        let need = self.occupied_hz() * 1.25;
+        RATES
+            .into_iter()
+            .find(|&r| f64::from(r) >= need)
+            .unwrap_or(20_000_000)
     }
 }
 
@@ -332,6 +363,8 @@ pub struct TxConfig {
     /// Send DVB-T2 with this configuration instead (the app offers it at
     /// 1.7 MHz: [`crate::modes::t2_mode`]); `None` is DVB-T in `mode`.
     pub t2: Option<T2Config>,
+    /// Send DVB-C instead (before `t2` and `mode`).
+    pub dvbc: Option<DvbcTx>,
     /// RF centre frequency, Hz.
     pub centre_hz: f64,
     pub rate: TxRate,
@@ -361,6 +394,7 @@ impl TxConfig {
             loop_input: true,
             mode: Mode::uk(Modulation::Qam64, Rate::R2_3),
             t2: None,
+            dvbc: None,
             centre_hz: 546_000_000.0,
             rate: TxRate::Native,
             level_dbfs: -12.0,
@@ -375,11 +409,18 @@ impl TxConfig {
 
     /// The radio rate, whole hertz.
     pub fn sample_rate_hz(&self) -> u32 {
-        self.rate.hz(self.bandwidth())
+        match (self.dvbc, self.rate) {
+            (Some(c), TxRate::Native) => c.native_hz(),
+            _ => self.rate.hz(self.bandwidth()),
+        }
     }
 
     /// The channel's width.
     pub fn bandwidth(&self) -> Bandwidth {
+        if self.dvbc.is_some() {
+            // A cable channel is 8 MHz (the radio's filter follows it).
+            return Bandwidth::Mhz8;
+        }
         self.t2
             .as_ref()
             .map_or(self.mode.bandwidth, |t| t.bandwidth)
@@ -387,12 +428,19 @@ impl TxConfig {
 
     /// The signal's own sample rate 1/T, Hz.
     pub fn native_rate_hz(&self) -> f64 {
+        if self.dvbc.is_some() {
+            // The DVB-C modulator makes the radio's rate itself.
+            return f64::from(self.sample_rate_hz());
+        }
         self.bandwidth().sample_rate_hz()
     }
 
     /// The transport stream rate the signal carries, bit/s (exact): EN 300
     /// 744 Table 17's for DVB-T, the PLP's for T2 ([`T2Config::ts_rate_bps`]).
     pub fn ts_rate_bps(&self) -> f64 {
+        if let Some(c) = self.dvbc {
+            return c.qam.useful_bitrate(c.symbol_rate);
+        }
         self.t2
             .as_ref()
             .map_or_else(|| self.mode.bitrate_hp(), |t| t.ts_rate_bps())
@@ -407,6 +455,9 @@ impl TxConfig {
     /// The span the carriers fill, Hz (7.61 MHz for 8 MHz DVB-T, 0.95 MHz
     /// for 1 MHz, 1.54 MHz for 1.7 MHz T2 8K).
     pub fn occupied_hz(&self) -> f64 {
+        if let Some(c) = self.dvbc {
+            return c.occupied_hz();
+        }
         match &self.t2 {
             Some(t) => t.mode.c_ps() as f64 * t.sample_rate_hz() / t.mode.fft.n() as f64,
             None => {
@@ -419,6 +470,21 @@ impl TxConfig {
     /// Check the settings against what the modulator and the radio accept.
     pub fn validate(&self) -> Result<()> {
         match &self.t2 {
+            _ if self.dvbc.is_some() => {
+                let c = self.dvbc.expect("checked");
+                if !(0.5e6..=7.2e6).contains(&c.symbol_rate) {
+                    return Err(Error::Other(
+                        "the DVB-C symbol rate must be 0.5 to 7.2 MBd".into(),
+                    ));
+                }
+                if f64::from(self.sample_rate_hz()) < c.occupied_hz() * 1.1 {
+                    return Err(Error::Other(format!(
+                        "{} MS/s does not hold a {:.2} MHz wide carrier",
+                        f64::from(self.sample_rate_hz()) / 1e6,
+                        c.occupied_hz() / 1e6
+                    )));
+                }
+            }
             None if self.mode.hierarchical() => {
                 return Err(Error::Other("hierarchical modes are not supported".into()));
             }
@@ -515,6 +581,38 @@ mod tests {
         assert!(c.validate().is_ok());
         assert_eq!(c.sample_rate_hz(), 2_000_000);
         assert_eq!(c.bandwidth(), Bandwidth::Mhz1_7);
+    }
+
+    #[test]
+    fn dvbc_runs_at_its_own_rate() {
+        let mut c = TxConfig::new("x.mp4".into());
+        c.dvbc = Some(DvbcTx {
+            qam: Qam::Qam64,
+            symbol_rate: 6.9e6,
+        });
+        assert!(c.validate().is_ok());
+        assert_eq!(c.sample_rate_hz(), 10_000_000);
+        assert_eq!(c.native_rate_hz(), 10e6);
+        assert!((c.ts_rate_bps() - 6.9e6 * 6.0 * 188.0 / 204.0).abs() < 1e-6);
+        assert!((c.occupied_hz() - 7.935e6).abs() < 1.0);
+        c.dvbc = Some(DvbcTx {
+            qam: Qam::Qam16,
+            symbol_rate: 1.74e6,
+        });
+        assert_eq!(c.sample_rate_hz(), 4_000_000);
+        // 1.74 MBd fills 2.0 MHz: 2 MS/s leaves it no room.
+        c.rate = TxRate::Fixed(2_000_000);
+        assert!(c.validate().is_err());
+        c.dvbc = Some(DvbcTx {
+            qam: Qam::Qam16,
+            symbol_rate: 1.5e6,
+        });
+        assert!(c.validate().is_ok());
+        c.dvbc = Some(DvbcTx {
+            qam: Qam::Qam256,
+            symbol_rate: 6.9e6,
+        });
+        assert!(c.validate().is_err(), "2 MS/s cannot hold 7.9 MHz");
     }
 
     #[test]

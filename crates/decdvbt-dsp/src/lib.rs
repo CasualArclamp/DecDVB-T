@@ -13,6 +13,7 @@ pub mod dc;
 pub mod ddc;
 pub mod dot;
 pub mod fir;
+pub mod halfband;
 pub mod resample;
 
 pub use agc::Agc;

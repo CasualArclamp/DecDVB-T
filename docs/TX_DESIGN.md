@@ -55,6 +55,13 @@ Package names: the library is `decdvbt-tx` (`crates/decdvbt-tx`, Rust name
 binary `decdvbt-tx`, because two packages in one workspace cannot share a name.
 `cargo run --release -p decdvbt-tx-app`.
 
+**DVB-C (2026-11-29).** The Standard box also offers DVB-C (EN 300 429):
+one QAM carrier, 16 to 256 points, 0.5 to 7.2 MBd, made at the radio's rate
+by `decdvbt_mod::dvbc::DvbcModulator` (no resampler), RS(204,188) and the
+byte interleaver as DVB-T, the NIT with the cable delivery descriptor (0x44).
+Everything in §6 applies unchanged; a cable band is not anyone's to radiate
+in, so the hover text says what the banner says: a coax with an attenuator.
+
 ## 2. Architecture
 
 ### 2.1 Threads and buffers

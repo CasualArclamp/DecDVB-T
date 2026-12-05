@@ -14,6 +14,12 @@
 //! Europe uses the VHF channels and, in places, UHF up to 69.
 //!
 //! The transmitter keeps to the UHF functions (`uhf_*`).
+//!
+//! Cable networks (DVB-C) use one 8 MHz raster from 114 to 858 MHz (centres
+//! 114 + 8·k MHz): the "Hyperband" special channels S21–S41 (306–466 MHz),
+//! the UHF channels C21–C69 above them, and below them 8 MHz slots that have
+//! no common names (they are written by their frequency, "162"). That is
+//! [`Plan::Cable`]; picking it is what puts the receiver on cable.
 
 /// The first and last UHF channel numbers of the Region 1 raster.
 pub const UHF_FIRST: u8 = 21;
@@ -80,10 +86,32 @@ pub enum Plan {
     /// Australia (ACMA): VHF 6–12 and 9A (7 MHz), UHF 28–51 (7 MHz, since the
     /// 700 MHz clearance), per the Australian Radiofrequency Spectrum Plan.
     Au,
+    /// A cable network (DVB-C): 8 MHz channels from 114 to 858 MHz, S21–S41
+    /// and C21–C69 named, the slots under 306 MHz by their frequency.
+    Cable,
+}
+
+/// The cable raster: channel `n` (1–94) is centred on 106 + 8·n MHz, so 1 is
+/// 114 MHz, 25 is S21 (306 MHz), 46 is C21 (474 MHz) and 94 is C69 (858 MHz).
+pub const CABLE_FIRST: u8 = 1;
+pub const CABLE_LAST: u8 = 94;
+const CABLE_S21: u8 = 25;
+const CABLE_C21: u8 = 46;
+
+fn cable_centre_hz(n: u8) -> Option<f64> {
+    (CABLE_FIRST..=CABLE_LAST)
+        .contains(&n)
+        .then_some((106.0 + 8.0 * f64::from(n)) * 1e6)
 }
 
 impl Plan {
-    pub const ALL: [Plan; 3] = [Plan::Eu, Plan::Uk, Plan::Au];
+    pub const ALL: [Plan; 4] = [Plan::Eu, Plan::Uk, Plan::Au, Plan::Cable];
+
+    /// Whether the plan is a cable network's (DVB-C) rather than a country's
+    /// terrestrial one.
+    pub fn is_cable(self) -> bool {
+        self == Plan::Cable
+    }
 
     /// The short code used on command lines and in the prefs file.
     pub fn code(self) -> &'static str {
@@ -91,6 +119,7 @@ impl Plan {
             Plan::Eu => "eu",
             Plan::Uk => "uk",
             Plan::Au => "au",
+            Plan::Cable => "cable",
         }
     }
 
@@ -100,6 +129,7 @@ impl Plan {
             Plan::Eu => "Europe (EU)",
             Plan::Uk => "United Kingdom",
             Plan::Au => "Australia",
+            Plan::Cable => "Cable (DVB-C)",
         }
     }
 
@@ -109,6 +139,7 @@ impl Plan {
             "eu" | "europe" | "e" => Some(Plan::Eu),
             "uk" | "gb" | "united kingdom" | "britain" => Some(Plan::Uk),
             "au" | "aus" | "australia" => Some(Plan::Au),
+            "cable" | "kabel" | "dvb-c" | "dvbc" | "catv" => Some(Plan::Cable),
             _ => None,
         }
     }
@@ -124,6 +155,7 @@ impl Plan {
                 .into_iter()
                 .chain(28..=51)
                 .collect(),
+            Plan::Cable => (CABLE_FIRST..=CABLE_LAST).collect(),
         }
     }
 
@@ -145,6 +177,7 @@ impl Plan {
                 28..=51 => Some((333.5 + 7.0 * n as f64) * 1e6),
                 _ => None,
             },
+            Plan::Cable => cable_centre_hz(n),
         }
     }
 
@@ -153,7 +186,7 @@ impl Plan {
         self.centre_hz(n)?;
         Some(match self {
             Plan::Eu if vhf_centre_hz(n).is_some() => 7e6,
-            Plan::Eu | Plan::Uk => CHANNEL_BW_HZ,
+            Plan::Eu | Plan::Uk | Plan::Cable => CHANNEL_BW_HZ,
             Plan::Au => 7e6,
         })
     }
@@ -170,6 +203,9 @@ impl Plan {
     /// in Australia.
     pub fn label(self, n: u8) -> String {
         match self {
+            Plan::Cable if n >= CABLE_C21 => format!("C{}", n - CABLE_C21 + 21),
+            Plan::Cable if n >= CABLE_S21 => format!("S{}", n - CABLE_S21 + 21),
+            Plan::Cable => format!("{:.0}", cable_centre_hz(n).unwrap_or(0.0) / 1e6),
             Plan::Au if n == AU_CH_9A => "V9A".into(),
             Plan::Au if n <= 12 => format!("V{n}"),
             Plan::Eu if vhf_centre_hz(n).is_some() => format!("E{n}"),
@@ -181,6 +217,9 @@ impl Plan {
     /// ("E5", "V6", "9A") where the plan has them.
     pub fn parse_channel(self, s: &str) -> Option<u8> {
         let up = s.trim().to_ascii_uppercase();
+        if self == Plan::Cable {
+            return Self::parse_cable(&up);
+        }
         if self == Plan::Au && matches!(up.as_str(), "9A" | "V9A" | "CH9A") {
             return Some(AU_CH_9A);
         }
@@ -195,6 +234,29 @@ impl Plan {
             .unwrap_or(&up);
         let n: u8 = digits.parse().ok()?;
         self.centre_hz(n).map(|_| n)
+    }
+}
+
+impl Plan {
+    /// A cable channel as typed: "S21"–"S41", "C21"–"C69" (or a bare 21–69),
+    /// or the slot's centre in MHz ("162", "306").
+    fn parse_cable(up: &str) -> Option<u8> {
+        if let Some(d) = up.strip_prefix('S') {
+            let k: u8 = d.parse().ok()?;
+            return (21..=41).contains(&k).then(|| CABLE_S21 + k - 21);
+        }
+        let digits = up
+            .strip_prefix("CH")
+            .or_else(|| up.strip_prefix('C'))
+            .unwrap_or(up);
+        let v: u16 = digits.parse().ok()?;
+        match v {
+            21..=69 => Some(CABLE_C21 + v as u8 - 21),
+            _ if !up.starts_with('C') => {
+                (CABLE_FIRST..=CABLE_LAST).find(|&n| cable_centre_hz(n) == Some(f64::from(v) * 1e6))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -330,6 +392,38 @@ mod tests {
         assert_eq!(all.len(), 8 + 24);
         let hz: Vec<f64> = all.iter().map(|&n| au.centre_hz(n).unwrap()).collect();
         assert!(hz.windows(2).all(|w| w[0] < w[1]), "frequency order");
+    }
+
+    #[test]
+    fn the_cable_raster() {
+        let c = Plan::Cable;
+        assert_eq!(c.centre_hz(1), Some(114e6));
+        assert_eq!(c.centre_hz(94), Some(858e6));
+        assert_eq!(c.centre_hz(0), None);
+        assert_eq!(c.centre_hz(95), None);
+        assert_eq!(c.label(1), "114");
+        assert_eq!(c.label(25), "S21");
+        assert_eq!(c.label(45), "S41");
+        assert_eq!(c.label(46), "C21");
+        assert_eq!(c.label(94), "C69");
+        // S21 is 306 MHz, S41 466, C21 474: the bands meet without a gap.
+        assert_eq!(c.centre_hz(c.parse_channel("S21").unwrap()), Some(306e6));
+        assert_eq!(c.centre_hz(c.parse_channel("s41").unwrap()), Some(466e6));
+        assert_eq!(c.centre_hz(c.parse_channel("C21").unwrap()), Some(474e6));
+        assert_eq!(c.centre_hz(c.parse_channel("34").unwrap()), Some(578e6));
+        assert_eq!(c.centre_hz(c.parse_channel("162").unwrap()), Some(162e6));
+        assert_eq!(c.parse_channel("163"), None);
+        assert_eq!(c.parse_channel("S42"), None);
+        assert_eq!(c.channel_at(370e6), Some(33));
+        assert_eq!(c.label(c.channel_at(370e6).unwrap()), "S29");
+        // UHF channels sit where the terrestrial plan has them.
+        for k in 21..=69u8 {
+            let n = c.parse_channel(&format!("C{k}")).unwrap();
+            assert_eq!(c.centre_hz(n), uhf_centre_hz(k));
+        }
+        assert_eq!(c.channels().len(), 94);
+        assert_eq!(Plan::parse("Kabel"), Some(Plan::Cable));
+        assert!(c.is_cable() && !Plan::Eu.is_cable());
     }
 
     #[test]

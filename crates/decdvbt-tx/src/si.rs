@@ -38,6 +38,8 @@ pub struct SiConfig {
     pub mode: Mode,
     /// A DVB-T2 transmission: its delivery descriptor instead of DVB-T's.
     pub t2: Option<T2Config>,
+    /// A DVB-C transmission: the cable delivery descriptor instead.
+    pub dvbc: Option<crate::config::DvbcTx>,
     pub centre_hz: f64,
     /// Seconds from UTC to local time, for the TOT's local_time_offset
     /// descriptor (the GUI passes the PC's).
@@ -95,6 +97,35 @@ pub fn terrestrial_delivery_descriptor(mode: &Mode, centre_hz: f64) -> Vec<u8> {
     b.push(guard << 3 | tm << 1);
     b.extend_from_slice(&[0xFF; 4]); // reserved_future_use
     descriptor(0x5A, &b)
+}
+
+/// EN 300 468 §6.2.13.1: the cable_delivery_system_descriptor (0x44): the
+/// centre (XXXX.XXXX MHz) and symbol rate (XXX.XXXX MBd) in BCD, RS(204,188)
+/// outside, the constellation, no inner code.
+pub fn cable_delivery_descriptor(c: &crate::config::DvbcTx, centre_hz: f64) -> Vec<u8> {
+    // `digits` decimal digits of `v`, two to a byte, the highest first.
+    let bcd = |v: u64, digits: usize| -> Vec<u8> {
+        let s = format!("{v:0digits$}");
+        let d: Vec<u8> = s.bytes().map(|b| b - b'0').collect();
+        d.chunks(2)
+            .map(|p| p[0] << 4 | p.get(1).copied().unwrap_or(0))
+            .collect()
+    };
+    let mut b = bcd((centre_hz / 100.0).round() as u64, 8);
+    // reserved_future_use(12), FEC_outer(4): 2 = RS(204,188).
+    b.extend_from_slice(&[0xFF, 0xF2]);
+    // modulation: 1 = 16-QAM … 5 = 256-QAM.
+    let code = decdvbt_core::dvbc::Qam::ALL
+        .iter()
+        .position(|&q| q == c.qam)
+        .map_or(0, |i| i as u8 + 1);
+    b.push(code);
+    // symbol_rate(28) in units of 100 Bd, FEC_inner(4): 15 = none.
+    // Seven digits fill 28 bits; the eighth nibble is FEC_inner.
+    let mut sr = bcd((c.symbol_rate / 100.0).round() as u64 * 10, 8);
+    sr[3] = (sr[3] & 0xF0) | 0x0F;
+    b.extend_from_slice(&sr);
+    descriptor(0x44, &b)
 }
 
 /// EN 300 468 §6.4.6.3: the T2_delivery_system_descriptor (extension
@@ -168,6 +199,9 @@ pub fn nit_section(cfg: &SiConfig, service_type: u8) -> Vec<u8> {
         &[(s.service_id >> 8) as u8, s.service_id as u8, service_type],
     );
     ts_desc.extend(match &cfg.t2 {
+        _ if cfg.dvbc.is_some() => {
+            cable_delivery_descriptor(&cfg.dvbc.expect("checked"), cfg.centre_hz)
+        }
         Some(t2) => t2_delivery_descriptor(t2, cfg.centre_hz),
         None => terrestrial_delivery_descriptor(&cfg.mode, cfg.centre_hz),
     });
@@ -326,6 +360,7 @@ mod tests {
             },
             mode: Mode::uk(Modulation::Qam64, Rate::R2_3),
             t2: None,
+            dvbc: None,
             centre_hz: 546_000_000.0,
             utc_offset_s: 3600,
         }
@@ -380,6 +415,44 @@ mod tests {
         let d = dvb_time(unix_secs(t));
         assert_eq!(u16::from_be_bytes([d[0], d[1]]), 61338);
         assert_eq!(&d[2..], &[0x13, 0x45, 0x09]);
+    }
+
+    #[test]
+    fn a_dvbc_nit_carries_the_cable_descriptor() {
+        let mut c = cfg();
+        c.dvbc = Some(crate::config::DvbcTx {
+            qam: decdvbt_core::dvbc::Qam::Qam256,
+            symbol_rate: 6.875e6,
+        });
+        c.centre_hz = 330e6;
+        let d = cable_delivery_descriptor(&c.dvbc.unwrap(), c.centre_hz);
+        // 0330.0000 MHz, RS(204,188), 256-QAM, 006.8750 MBd, no inner code.
+        assert_eq!(
+            d,
+            [
+                0x44, 11, 0x03, 0x30, 0x00, 0x00, 0xFF, 0xF2, 5, 0x00, 0x68, 0x75, 0x0F
+            ]
+        );
+        let mut inj = SiInjector::new(c, 0x19);
+        let mut an = TsAnalyser::new();
+        let mut nit_in = [0xFFu8; TS_LEN];
+        nit_in[..5].copy_from_slice(&[0x47, 0x40, 0x10, 0x15, 0]);
+        for i in 0..200 {
+            let mut p = if i % 50 == 0 {
+                nit_in
+            } else {
+                let mut n = [0xFFu8; TS_LEN];
+                n[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+                n
+            };
+            inj.process(&mut p, 100.0);
+            an.packet(&p);
+        }
+        let t = &an.report().network.transponders[0];
+        assert!(t.terrestrial.is_none());
+        let cd = t.cable.expect("the cable descriptor");
+        assert_eq!(cd.centre_hz, 330_000_000);
+        assert_eq!(cd.describe(), "256-QAM 6.875 MBd");
     }
 
     #[test]

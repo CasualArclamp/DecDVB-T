@@ -450,6 +450,7 @@ fn produce(core: &Arc<Core>, cfg: &TxConfig, dump: Option<&Path>) -> Result<()> 
             service: cfg.service.clone(),
             mode: cfg.mode,
             t2: cfg.t2.clone(),
+            dvbc: cfg.dvbc,
             centre_hz: cfg.centre_hz,
             utc_offset_s: local_utc_offset_s(),
         },

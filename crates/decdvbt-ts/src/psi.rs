@@ -222,6 +222,78 @@ impl Terrestrial {
     }
 }
 
+/// A cable delivery system descriptor (EN 300 468 §6.2.13.1): where and how a
+/// DVB-C (EN 300 429) multiplex is sent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CableDelivery {
+    pub centre_hz: u64,
+    /// The constellation (`None` for a code DVB-C does not have).
+    pub qam: Option<decdvbt_core::dvbc::Qam>,
+    /// Symbol rate, Bd.
+    pub symbol_rate: f64,
+    /// Outer code: "RS(204,188)" (code 2), "none" (1) or "?".
+    pub fec_outer: &'static str,
+    /// Inner code: DVB-C has none ("none", code 15); a network may give a
+    /// rate here for a DVB-S multiplex carried on.
+    pub fec_inner: &'static str,
+}
+
+impl CableDelivery {
+    /// "256-QAM 6.900 MBd".
+    pub fn describe(&self) -> String {
+        format!(
+            "{} {:.3} MBd",
+            self.qam.map_or("?", |q| q.name()),
+            self.symbol_rate / 1e6
+        )
+    }
+
+    fn parse(d: &[u8]) -> Option<CableDelivery> {
+        if d.len() < 11 {
+            return None;
+        }
+        // Binary-coded decimal: each nibble a digit, the first the highest.
+        let bcd = |bytes: &[u8], digits: usize| -> Option<u64> {
+            let mut v = 0u64;
+            for i in 0..digits {
+                let b = bytes[i / 2];
+                let n = if i % 2 == 0 { b >> 4 } else { b & 0x0F };
+                if n > 9 {
+                    return None;
+                }
+                v = v * 10 + u64::from(n);
+            }
+            Some(v)
+        };
+        // XXXX.XXXX MHz and XXX.XXXX Msymbol/s: units of 100 Hz and 100 Bd.
+        let centre_hz = bcd(&d[0..4], 8)? * 100;
+        let symbol_rate = bcd(&d[7..11], 7)? as f64 * 100.0;
+        Some(CableDelivery {
+            centre_hz,
+            qam: decdvbt_core::dvbc::Qam::from_descriptor(d[6]),
+            symbol_rate,
+            fec_outer: match d[5] & 0x0F {
+                1 => "none",
+                2 => "RS(204,188)",
+                _ => "?",
+            },
+            fec_inner: match d[10] & 0x0F {
+                1 => "1/2",
+                2 => "2/3",
+                3 => "3/4",
+                4 => "5/6",
+                5 => "7/8",
+                6 => "8/9",
+                7 => "3/5",
+                8 => "4/5",
+                9 => "9/10",
+                15 => "none",
+                _ => "?",
+            },
+        })
+    }
+}
+
 /// A T2 delivery system descriptor (EN 300 468 §6.4.6.3, an extension
 /// descriptor, tag 0x7F extension 0x04): how a DVB-T2 multiplex is sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -293,6 +365,8 @@ pub struct Transponder {
     pub terrestrial: Option<Terrestrial>,
     /// A DVB-T2 multiplex.
     pub t2: Option<T2Delivery>,
+    /// A cable (DVB-C) multiplex.
+    pub cable: Option<CableDelivery>,
     /// Its services: (service id, service type).
     pub services: Vec<(u16, u8)>,
     /// Its logical channel numbers: (service id, number, visible).
@@ -365,6 +439,8 @@ pub struct TsReport {
     /// The offset from UTC the TOT gives for the stream's region.
     pub local_time: Option<LocalTime>,
     pub bad_sections: u64,
+    /// A DOCSIS downstream's network metadata, when PID 0x1FFE carries one.
+    pub docsis: Option<crate::docsis::DocsisReport>,
 }
 
 /// Watches a transport stream: PID counts, continuity, and the PSI/SI.
@@ -396,6 +472,8 @@ pub struct TsAnalyser {
     /// The original network id, from the SDT.
     pub original_network_id: Option<u16>,
     pub bad_sections: u64,
+    /// The DOCSIS MAC frames on PID 0x1FFE, once one has come.
+    docsis: Option<crate::docsis::Docsis>,
     // Rate window: signal seconds, and packet counts at its start.
     win_secs: f64,
     win_start: BTreeMap<u16, u64>,
@@ -421,6 +499,11 @@ impl TsAnalyser {
         st.packets += 1;
         if tei {
             st.errors += 1;
+            if pid == crate::docsis::PID_DOCSIS
+                && let Some(d) = self.docsis.as_mut()
+            {
+                d.lost();
+            }
             return; // nothing in it can be trusted
         }
         if scrambling != 0 {
@@ -457,6 +540,12 @@ impl TsAnalyser {
         let payload = &p[at..];
         if pusi && payload.len() >= 4 && payload[..3] == [0, 0, 1] {
             st.pes_stream_id = Some(payload[3]);
+        }
+        if pid == crate::docsis::PID_DOCSIS {
+            self.docsis
+                .get_or_insert_with(crate::docsis::Docsis::new)
+                .push(pusi, payload);
+            return;
         }
         let is_si = matches!(
             pid,
@@ -744,6 +833,7 @@ impl TsAnalyser {
             for (tag, d) in descriptors(desc) {
                 match tag {
                     0x5A => t.terrestrial = Terrestrial::parse(d),
+                    0x44 => t.cable = CableDelivery::parse(d),
                     0x7F if d.first() == Some(&0x04) => t.t2 = T2Delivery::parse(d),
                     // service_list_descriptor: (service id, type) pairs.
                     0x41 => t.services.extend(
@@ -839,6 +929,7 @@ impl TsAnalyser {
             0x0013 => return ("RST".into(), None),
             PID_TDT => return ("TDT / TOT".into(), None),
             PID_NULL => return ("null (stuffing)".into(), None),
+            crate::docsis::PID_DOCSIS => return ("DOCSIS MAC frames".into(), None),
             _ => {}
         }
         if let Some(&n) = self.pmt_pids.get(&pid) {
@@ -921,6 +1012,7 @@ impl TsAnalyser {
                         t.terrestrial
                             .map(|d| d.centre_hz)
                             .or(t.t2.and_then(|d| d.centre_hz))
+                            .or(t.cable.map(|d| d.centre_hz))
                     });
                 o
             })
@@ -938,6 +1030,17 @@ impl TsAnalyser {
             utc_unix: self.utc_unix,
             local_time: self.local_time,
             bad_sections: self.bad_sections,
+            // The load against the packets that came through clean on the
+            // MAC frames' PID and as stuffing: packets flagged as errors
+            // (before a lock, say) carry nothing of the channel's.
+            docsis: self.docsis.as_ref().map(|d| {
+                let clean = |pid: u16| {
+                    self.pids
+                        .get(&pid)
+                        .map_or(0, |s| s.packets.saturating_sub(s.errors))
+                };
+                d.report(clean(crate::docsis::PID_DOCSIS) + clean(PID_NULL))
+            }),
         }
     }
 }
@@ -1290,6 +1393,51 @@ mod tests {
         a.programmes.entry(0x1002).or_default().number = 0x1002;
         let r = a.report();
         assert_eq!(r.programmes[0].lcn, Some(105));
+    }
+
+    #[test]
+    fn a_cable_nit_gives_frequency_rate_and_constellation() {
+        // Two multiplexes of a cable network: 370 MHz 64-QAM 6.875 MBd and
+        // 306 MHz 256-QAM 6.900 MBd, both RS(204,188) and no inner code.
+        let cable = |mhz: &[u8; 4], qam: u8, rate: &[u8; 4]| {
+            let mut v = mhz.to_vec();
+            v.extend_from_slice(&[0xFF, 0xF2, qam]);
+            v.extend_from_slice(&rate[..3]);
+            v.push(rate[3] | 0x0F);
+            desc(0x44, &v)
+        };
+        let mut nit = vec![0xF0, 0x00];
+        let mut loop_ = Vec::new();
+        for (ts, d) in [
+            (
+                0x0401u16,
+                cable(&[0x03, 0x70, 0x00, 0x00], 3, &[0x00, 0x68, 0x75, 0x00]),
+            ),
+            (
+                0x0402u16,
+                cable(&[0x03, 0x06, 0x00, 0x00], 5, &[0x00, 0x69, 0x00, 0x00]),
+            ),
+        ] {
+            loop_.extend_from_slice(&ts.to_be_bytes());
+            loop_.extend_from_slice(&[0x00, 0x85]);
+            loop_.extend_from_slice(&[0xF0 | (d.len() >> 8) as u8, d.len() as u8]);
+            loop_.extend_from_slice(&d);
+        }
+        nit.extend_from_slice(&[0xF0 | (loop_.len() >> 8) as u8, loop_.len() as u8]);
+        nit.extend_from_slice(&loop_);
+        let mut a = TsAnalyser::new();
+        a.packet(&section_packet(PID_NIT, 0, &section(0x40, 0x0085, 0, &nit)));
+        let ts = &a.network.transponders;
+        assert_eq!(ts.len(), 2);
+        let c = ts[0].cable.unwrap();
+        assert_eq!(c.centre_hz, 370_000_000);
+        assert_eq!(c.qam, Some(decdvbt_core::dvbc::Qam::Qam64));
+        assert_eq!(c.symbol_rate, 6_875_000.0);
+        assert_eq!((c.fec_outer, c.fec_inner), ("RS(204,188)", "none"));
+        assert_eq!(c.describe(), "64-QAM 6.875 MBd");
+        let c = ts[1].cable.unwrap();
+        assert_eq!(c.centre_hz, 306_000_000);
+        assert_eq!(c.describe(), "256-QAM 6.900 MBd");
     }
 
     #[test]

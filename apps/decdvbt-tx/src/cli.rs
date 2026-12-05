@@ -61,6 +61,8 @@ pub struct Options {
     pub mode: Option<Mode>,
     /// `--t2`: send DVB-T2 at 1.7 MHz in this mode.
     pub t2: Option<T2Config>,
+    /// `--dvbc QAM [--symbol-rate MBD]`: send DVB-C (cable).
+    pub dvbc: Option<(decdvbt_core::dvbc::Qam, Option<f64>)>,
     pub centre_hz: Option<f64>,
     pub sink: Option<SinkArg>,
     pub start: bool,
@@ -96,6 +98,22 @@ impl Options {
                         crate::settings::parse_t2(&t)
                             .ok_or(format!("not a 1.7 MHz T2 mode the app offers: {t}"))?,
                     );
+                }
+                "--dvbc" => {
+                    let q = value("a constellation: 16, 32, 64, 128 or 256")?;
+                    let qam = decdvbt_core::dvbc::Qam::parse(&q)
+                        .ok_or(format!("--dvbc: 16, 32, 64, 128 or 256, not {q}"))?;
+                    o.dvbc = Some((qam, o.dvbc.and_then(|d| d.1)));
+                }
+                "--symbol-rate" => {
+                    let r: f64 = value("MBd")?
+                        .parse()
+                        .map_err(|_| "--symbol-rate needs a number (MBd)".to_string())?;
+                    if !(0.5..=7.2).contains(&r) {
+                        return Err("--symbol-rate must be 0.5 to 7.2 MBd".into());
+                    }
+                    let qam = o.dvbc.map_or(decdvbt_core::dvbc::Qam::Qam64, |d| d.0);
+                    o.dvbc = Some((qam, Some(r)));
                 }
                 "--freq-mhz" => {
                     let f: f64 = value("MHz")?

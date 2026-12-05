@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use decdvbt_core::Iq;
+use decdvbt_core::dvbc::Qam;
 use decdvbt_core::dvbt::Modulation;
+use decdvbt_rx::dvbc::DvbcStatus;
 use decdvbt_rx::receiver::ReceiverStatus;
 use decdvbt_rx::scope::{Measurements, Scopes};
 use eframe::egui::{
@@ -155,6 +157,8 @@ pub struct ScopeView {
     /// The T2 cells shown are a rotated constellation's, turned back.
     derotated: bool,
     pilot_mark: f32,
+    /// A DVB-C signal's constellation, once its carrier is in.
+    dvbc: Option<Qam>,
     seen: bool,
     measurements: Option<Arc<Measurements>>,
 }
@@ -172,6 +176,7 @@ impl Default for ScopeView {
             t2: None,
             derotated: false,
             pilot_mark: 4.0 / 3.0,
+            dvbc: None,
             seen: false,
             measurements: None,
         }
@@ -195,8 +200,20 @@ impl ScopeView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, st: &ReceiverStatus) {
+    /// The scopes and the channel plots; `cable` is the cable receiver's
+    /// status while it is the one running (its scopes are the symbols before
+    /// the equaliser, after it and decided; its channel is the equaliser's).
+    pub fn show(&mut self, ui: &mut Ui, st: &ReceiverStatus, cable: Option<&DvbcStatus>) {
+        let names = if cable.is_some() {
+            ["before equaliser", "equalised", "decided"]
+        } else {
+            ["tps", "pilots", "data"]
+        };
+        for (ph, name) in self.scopes.iter_mut().zip(names) {
+            ph.name = name;
+        }
         for s in std::mem::take(&mut self.pending) {
+            self.dvbc = s.dvbc;
             self.scopes[0].add(&s.tps, Some(1.0));
             self.scopes[1].add(&s.pilots, Some(1.0));
             self.scopes[2].add(&s.data, Some(1.0));
@@ -209,9 +226,29 @@ impl ScopeView {
         }
         let modulation = self.modulation;
         let (t2, pilot_mark, derotated) = (self.t2, self.pilot_mark, self.derotated);
+        let dvbc = self.dvbc.filter(|_| cable.is_some());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Scopes").strong());
-            if !self.seen {
+            if let Some(c) = cable {
+                use decdvbt_rx::dvbc::DvbcState;
+                let carrier = matches!(c.state, DvbcState::Carrier | DvbcState::Locked);
+                let mut bits = vec![c.state.name().to_string()];
+                bits.extend(c.qam.filter(|_| carrier).map(|q| q.name().to_string()));
+                if c.symbol_rate > 0.0 {
+                    bits.push(format!("{:.4} MBd", c.symbol_rate / 1e6));
+                }
+                if carrier {
+                    bits.push(format!("MER {:.1} dB", c.mer_db));
+                    bits.push(format!("before RS {:.1e}", c.outer.pre_rs_ber()));
+                    let o = &c.outer;
+                    let total = (o.clean + o.corrected + o.uncorrectable).max(1);
+                    bits.push(format!(
+                        "after RS {:.1e} blocks lost",
+                        o.uncorrectable as f64 / total as f64
+                    ));
+                }
+                ui.label(RichText::new(bits.join(" · ")).color(SNR));
+            } else if !self.seen {
                 ui.label(RichText::new("waiting for a lock").weak());
             } else {
                 let mut bits = Vec::new();
@@ -262,18 +299,39 @@ impl ScopeView {
         let seen = self.seen;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let marks: [Vec<Iq>; 3] = [
-                vec![Iq::new(1.0, 0.0), Iq::new(-1.0, 0.0)],
-                vec![Iq::new(pilot_mark, 0.0), Iq::new(-pilot_mark, 0.0)],
-                ideal(modulation, t2),
-            ];
+            let marks: [Vec<Iq>; 3] = if cable.is_some() {
+                [
+                    Vec::new(),
+                    Vec::new(),
+                    dvbc.map_or_else(Vec::new, |q| q.constellation().points.clone()),
+                ]
+            } else {
+                [
+                    vec![Iq::new(1.0, 0.0), Iq::new(-1.0, 0.0)],
+                    vec![Iq::new(pilot_mark, 0.0), Iq::new(-pilot_mark, 0.0)],
+                    ideal(modulation, t2),
+                ]
+            };
             for (ph, marks) in self.scopes.iter_mut().zip(&marks) {
                 scope(ui, size, ph, seen, marks);
             }
             let m = self.measurements.as_deref();
-            response_plot(ui, vec2(plots_w, height), m);
-            snr_plot(ui, vec2(plots_w, height), m);
-            impulse_plot(ui, vec2(plots_w, height), m);
+            if cable.is_some() {
+                // A single carrier: no per-carrier SNR; the channel's gain,
+                // its group delay and its echoes, from the equaliser.
+                gain_plot(ui, vec2(plots_w, height), m);
+                response_plot(ui, vec2(plots_w, height), m);
+                impulse_plot_titled(
+                    ui,
+                    vec2(plots_w, height),
+                    m,
+                    "channel from the equaliser, dB (µs)",
+                );
+            } else {
+                response_plot(ui, vec2(plots_w, height), m);
+                snr_plot(ui, vec2(plots_w, height), m);
+                impulse_plot(ui, vec2(plots_w, height), m);
+            }
         });
     }
 }
@@ -576,6 +634,18 @@ fn response_plot(ui: &mut Ui, size: egui::Vec2, m: Option<&Measurements>) {
     );
 }
 
+fn gain_plot(ui: &mut Ui, size: egui::Vec2, m: Option<&Measurements>) {
+    across_band(
+        ui,
+        size,
+        "channel gain, dB (MHz from centre)",
+        m,
+        |m| &m.gain_db,
+        SNR,
+        -30.0,
+    );
+}
+
 fn snr_plot(ui: &mut Ui, size: egui::Vec2, m: Option<&Measurements>) {
     let title = match m {
         Some(m) => format!("SNR per carrier, mean {:.1} dB", m.mean_snr_db),
@@ -587,7 +657,13 @@ fn snr_plot(ui: &mut Ui, size: egui::Vec2, m: Option<&Measurements>) {
 /// The impulse response: level against delay from the strongest path, the
 /// guard interval marked (later echoes fall into the next symbol).
 fn impulse_plot(ui: &mut Ui, size: egui::Vec2, m: Option<&Measurements>) {
-    let (resp, p, plot) = frame(ui, size, "impulse response, dB (µs)");
+    impulse_plot_titled(ui, size, m, "impulse response, dB (µs)");
+}
+
+/// The impulse response under `title`; on cable the marked "guard" is how
+/// far the equaliser reaches (an echo past it is not undone).
+fn impulse_plot_titled(ui: &mut Ui, size: egui::Vec2, m: Option<&Measurements>, title: &str) {
+    let (resp, p, plot) = frame(ui, size, title);
     let font = FontId::monospace(10.0);
     let Some(m) = m.filter(|m| m.delay_us.len() > 2) else {
         p.text(

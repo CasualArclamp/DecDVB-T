@@ -19,8 +19,10 @@ use decdvbt_core::dvbt::Bandwidth;
 use decdvbt_core::{Iq, SampleFormat};
 use decdvbt_io::{IqFileWriter, IqSource};
 
+use decdvbt_core::dvbc::Qam;
 use decdvbt_rx::auto::{AutoReceiver, Standard};
 use decdvbt_rx::delay_doppler::{DelayDoppler, FreqDoppler};
+use decdvbt_rx::dvbc::{DvbcAuto, DvbcStatus};
 use decdvbt_rx::radar::{RadarHistory, RangeDoppler};
 use decdvbt_rx::receiver::ReceiverStatus;
 use decdvbt_rx::scope::{Measurements, Scopes};
@@ -127,10 +129,22 @@ pub enum Command {
     /// symbols, over this coherent interval and out to this range; `None`
     /// stops it (it costs a transform a symbol and the maps, nothing else).
     Radar(Option<RadarAsk>),
+    /// Receive cable (DVB-C) instead of DVB-T/T2, or go back to them with
+    /// `None`. The receiver starts again for it.
+    Cable(Option<CableAsk>),
     /// The channel's width (8 MHz until told): nothing in the signal says it,
     /// and it sets the signal's sample rate. The receiver and the sounder start
     /// again for it; 1 MHz looks for DVB-T only, 1.7 MHz for DVB-T2 only.
     Bandwidth(Bandwidth),
+}
+
+/// What the cable receiver is told.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CableAsk {
+    /// Symbol rate, Bd; found from the signal when `None`.
+    pub symbol_rate: Option<f64>,
+    /// The constellation; found when `None`.
+    pub qam: Option<Qam>,
 }
 
 /// What the radar is asked for.
@@ -175,6 +189,7 @@ struct DecoderOut {
     t2: Option<Box<T2Status>>,
     /// See [`DecoderUpdate::t2_unsupported`].
     t2_unsupported: Option<u8>,
+    dvbc: Option<Box<DvbcStatus>>,
     /// Packets made since the receiver was started.
     packets: u64,
     scopes: Option<Arc<Scopes>>,
@@ -240,6 +255,8 @@ pub struct DecoderUpdate {
     /// the T2 receiver does not decode (MISO, T2-Lite; see
     /// `T2Status::p1_unsupported`), so the GUI can say why there is no lock.
     pub t2_unsupported: Option<u8>,
+    /// The cable receiver's status, while it is the one running.
+    pub dvbc: Option<Box<DvbcStatus>>,
     /// Transport packets decoded since the receiver was started.
     pub packets: u64,
     /// The scopes' cells and the measurements, if new ones have been made
@@ -385,6 +402,7 @@ impl Rx {
             standard: o.standard,
             t2: o.t2.clone(),
             t2_unsupported: o.t2_unsupported,
+            dvbc: o.dvbc.clone(),
             packets: o.packets,
             scopes: o.scopes.take(),
             measurements: o.measurements.take(),
@@ -465,6 +483,10 @@ fn run(
     // The receiver, with the RF frequency of the signal it was asked for.
     let mut decoder: Option<(AutoReceiver, f64)> = None;
     let mut decoder_pub = Instant::now();
+    // Cable: what the receiver is told, and the receiver with the RF
+    // frequency of its signal (it runs instead of `decoder`).
+    let mut cable: Option<CableAsk> = None;
+    let mut cable_rx: Option<(DvbcAuto, f64)> = None;
     let mut settle = Settle::default();
     let mut front = FrontEnd::new(FrontEndSettings::default());
     let mut heat_scratch: Vec<Measurements> = Vec::new();
@@ -511,6 +533,10 @@ fn run(
         d.set_heat(heat.unwrap_or(0.0));
         d
     };
+    let new_cable = |vfo_hz: f64, centre: f64, rate: f64, ask: CableAsk| {
+        let offset = if centre > 0.0 { vfo_hz - centre } else { 0.0 };
+        DvbcAuto::new(rate, offset, ask.symbol_rate, ask.qam)
+    };
 
     while !sh.stop.load(Ordering::Relaxed) {
         loop {
@@ -524,7 +550,10 @@ fn run(
                     }
                 }
                 Ok(Command::Decode(vfo)) => {
-                    decoder = vfo.map(|v| {
+                    cable_rx = cable.and_then(|ask| {
+                        vfo.map(|v| (new_cable(v, source.center_freq(), rate, ask), v))
+                    });
+                    decoder = vfo.filter(|_| cable.is_none()).map(|v| {
                         let d = new_decoder(
                             v,
                             source.center_freq(),
@@ -593,6 +622,11 @@ fn run(
                             ts_scratch.clear();
                             feeder.reset();
                         }
+                        if let (Some((c, v)), Some(ask)) = (&mut cable_rx, cable) {
+                            *c = new_cable(*v, source.center_freq(), rate, ask);
+                            ts_scratch.clear();
+                            feeder.reset();
+                        }
                     }
                     Ok(false) => {}
                     Err(e) => set_error(e.to_string()),
@@ -619,6 +653,33 @@ fn run(
                     }
                 }
                 Ok(Command::Bandwidth(_)) => {}
+                Ok(Command::Cable(ask)) if ask != cable => {
+                    cable = ask;
+                    // Whichever receiver runs starts again as the other.
+                    let vfo = cable_rx
+                        .as_ref()
+                        .map(|(_, v)| *v)
+                        .or(decoder.as_ref().map(|(_, v)| *v));
+                    cable_rx = cable.and_then(|ask| {
+                        vfo.map(|v| (new_cable(v, source.center_freq(), rate, ask), v))
+                    });
+                    decoder = vfo.filter(|_| cable.is_none()).map(|v| {
+                        let d = new_decoder(
+                            v,
+                            source.center_freq(),
+                            rate,
+                            heat_rate,
+                            sounder.is_some(),
+                            bandwidth,
+                            radar_ask.is_some(),
+                        );
+                        (d, v)
+                    });
+                    *sh.decoder.lock().unwrap() = DecoderOut::default();
+                    ts_scratch.clear();
+                    feeder.reset();
+                }
+                Ok(Command::Cable(_)) => {}
                 Ok(Command::Record(path)) => {
                     if let Some((w, ..)) = writer.take()
                         && let Err(e) = w.finish()
@@ -654,6 +715,9 @@ fn run(
                     }
                     if let Some((d, _)) = &mut decoder {
                         d.reset();
+                    }
+                    if let (Some((c, v)), Some(ask)) = (&mut cable_rx, cable) {
+                        *c = new_cable(*v, source.center_freq(), rate, ask);
                     }
                     continue;
                 }
@@ -692,7 +756,9 @@ fn run(
             .as_ref()
             .is_some_and(|(d, _)| d.standard() == Standard::Dvbt2);
         if let Some((s, _)) = &mut sounder {
-            if !t2_locked {
+            // On cable there is no OFDM to sound: the channel comes from the
+            // cable receiver's equaliser instead.
+            if !t2_locked && cable_rx.is_none() {
                 meter.time(Stage::Sounder, || s.push(&block, at));
             }
             if sounder_pub.elapsed() >= pace.publish {
@@ -783,6 +849,35 @@ fn run(
                 o.heat.extend(heat_scratch.drain(..).map(Arc::new));
                 let extra = o.heat.len().saturating_sub(MAX_HEAT);
                 o.heat.drain(..extra);
+            }
+        }
+
+        if let Some((c, _)) = &mut cable_rx {
+            meter.time(Stage::Decoder, || {
+                if scopes_on && scopes_at.elapsed() >= pace.scopes {
+                    scopes_at = Instant::now();
+                    c.request_scopes();
+                }
+                c.push(&block);
+                c.take_ts(&mut ts_scratch);
+            });
+            if decoder_pub.elapsed() >= pace.publish {
+                decoder_pub = Instant::now();
+                let packets = (ts_scratch.len() / 188) as u64;
+                feeder.feed(std::mem::take(&mut ts_scratch));
+                let measured = (measure_on && measure_at.elapsed() >= pace.measure).then(|| {
+                    measure_at = Instant::now();
+                    meter.time(Stage::Decoder, || c.measure())
+                });
+                let mut o = sh.decoder.lock().unwrap();
+                o.dvbc = Some(Box::new(c.status()));
+                o.packets += packets;
+                if let Some(s) = c.take_scopes() {
+                    o.scopes = Some(Arc::new(s));
+                }
+                if let Some(Some(m)) = measured {
+                    o.measurements = Some(Arc::new(m));
+                }
             }
         }
 
@@ -1118,6 +1213,93 @@ mod tests {
 
     /// The same kind of signal with the receiver on: it locks, reads the TPS
     /// and hands over transport packets that are the stream that went in.
+    #[test]
+    fn the_cable_receiver_runs_in_the_thread() {
+        use decdvbt_io::IqFileReader;
+        use decdvbt_mod::channel::{Channel, Path as ChPath};
+        use decdvbt_mod::sim::{DvbcSimOptions, generate_dvbc};
+        use decdvbt_mod::ts::check_test_payload;
+
+        let opts = DvbcSimOptions {
+            qam: Qam::Qam64,
+            symbol_rate: 6.875e6,
+            ts_file: None,
+            seconds: 1.5,
+            out_rate_hz: 10e6,
+            level_dbfs: -18.0,
+            channel: Channel {
+                paths: vec![ChPath::echo(0.0, 0.0), ChPath::echo(0.4, -15.0)],
+                cfo_hz: 20_000.0,
+                cn_db: Some(32.0),
+                ..Default::default()
+            },
+        };
+        let path = std::env::temp_dir().join("decdvbt-engine-cable.cs8");
+        let mut w = decdvbt_io::IqFileWriter::create(&path, SampleFormat::Cs8).unwrap();
+        generate_dvbc(&opts, |b| w.write(b).map_err(|e| e.to_string())).unwrap();
+        w.finish().unwrap();
+
+        let src = IqFileReader::open(&path, SampleFormat::Cs8, 10e6, 1 << 17)
+            .unwrap()
+            .with_center_freq(370e6);
+        let rx = Rx::start(Box::new(src), RxOptions::default(), None);
+        let (tap, tap_rx) = decdvbt_ts::TsTap::new(4096);
+        rx.set_outputs(Outputs {
+            tap: Some(tap),
+            ..Default::default()
+        });
+        // Rate and constellation found from the signal.
+        rx.send(Command::Cable(Some(CableAsk::default())));
+        rx.send(Command::Decode(Some(370e6)));
+        rx.send(Command::Scopes(true));
+        rx.send(Command::Measure(true));
+        let t0 = Instant::now();
+        let (mut ts, mut status) = (Vec::new(), None);
+        let (mut scopes, mut measurements) = (None, None);
+        // Until a few thousand packets and a measurement are in (packets
+        // past the first few thousand are not kept: the file plays faster
+        // than real time and starts again at its end, and so would the
+        // counters).
+        while t0.elapsed() < Duration::from_secs(8)
+            && (ts.len() < 188 * 3000 || measurements.is_none())
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            let u = rx.take_decoder();
+            for batch in tap_rx.try_iter() {
+                for p in &batch {
+                    if ts.len() < 188 * 3000 {
+                        ts.extend_from_slice(p);
+                    }
+                }
+            }
+            status = u.dvbc.or(status);
+            scopes = u.scopes.or(scopes);
+            measurements = u.measurements.or(measurements);
+        }
+        drop(rx);
+        let _ = std::fs::remove_file(&path);
+        let st = status.expect("a cable status");
+        assert_eq!(st.qam, Some(Qam::Qam64), "{st:?}");
+        assert!(
+            (st.symbol_rate - 6.875e6).abs() < 200.0,
+            "{}",
+            st.symbol_rate
+        );
+        let counters: Vec<u32> = ts
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .filter_map(|p| check_test_payload(p))
+            .collect();
+        assert!(counters.len() > 1000, "{} data packets", counters.len());
+        assert!(counters.windows(2).all(|w| w[1] == w[0] + 1));
+        let scopes = scopes.expect("scopes");
+        assert!(!scopes.tps.is_empty() && !scopes.pilots.is_empty());
+        let m = measurements.expect("measurements");
+        let e = m.echoes.iter().find(|e| e.db > -20.0).expect("the echo");
+        assert!((e.delay_us - 0.4).abs() < 0.08, "{e:?}");
+    }
+
     #[test]
     fn the_receiver_runs_in_the_thread() {
         use decdvbt_core::dvbt::Mode;

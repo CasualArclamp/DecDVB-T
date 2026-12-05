@@ -37,6 +37,7 @@ use std::time::Instant;
 use decdvbt_core::{Error, Iq, Result};
 use decdvbt_dsp::Resampler;
 use decdvbt_mod::Modulator;
+use decdvbt_mod::dvbc::DvbcModulator;
 use decdvbt_mod::t2::T2Modulator;
 use decdvbt_mod::ts::TsSource;
 
@@ -55,7 +56,12 @@ enum Source {
         frame: Vec<Iq>,
         at: usize,
     },
+    /// DVB-C, made at the radio's rate.
+    Dvbc(Box<DvbcModulator>),
 }
+
+/// Samples of DVB-C made in one step: about a DVB-T 8k symbol's worth.
+const DVBC_STEP: usize = 8192;
 
 /// Samples of a T2 frame handed out in one step: about a DVB-T 8k symbol.
 const T2_STEP: usize = 8192;
@@ -65,6 +71,7 @@ impl Source {
         match self {
             Source::Dvbt(m) => m.mean_power(),
             Source::T2 { modulator, .. } => modulator.mean_power(),
+            Source::Dvbc(_) => 1.0,
         }
     }
 
@@ -73,6 +80,10 @@ impl Source {
     fn next(&mut self, out: &mut Vec<Iq>) {
         match self {
             Source::Dvbt(m) => m.next_symbol(out),
+            Source::Dvbc(m) => {
+                out.clear();
+                m.generate(DVBC_STEP, out);
+            }
             Source::T2 {
                 modulator,
                 frame,
@@ -157,6 +168,15 @@ impl IqGenerator {
     ) -> Result<IqGenerator> {
         cfg.validate()?;
         let modulator = match &cfg.t2 {
+            _ if cfg.dvbc.is_some() => {
+                let c = cfg.dvbc.expect("checked");
+                Source::Dvbc(Box::new(DvbcModulator::new(
+                    c.qam,
+                    c.symbol_rate,
+                    f64::from(cfg.sample_rate_hz()),
+                    ts,
+                )))
+            }
             None => Source::Dvbt(Box::new(
                 Modulator::new(cfg.mode, None, ts).map_err(Error::Other)?,
             )),
@@ -203,6 +223,14 @@ impl IqGenerator {
     /// Discard the warm-up symbols with `priming` set, then clear it.
     pub fn warm_up(&mut self) {
         let start = Instant::now();
+        // DVB-C: past the byte interleaver's filling (twelve packets go out
+        // as zeros: one repeated point, a tone).
+        if let Source::Dvbc(m) = &mut self.modulator {
+            let symbols = 12.0 * 204.0 * 8.0 / m.qam().bits() as f64;
+            let samples = (symbols * self.rate_hz / m.symbol_rate()).ceil() as usize;
+            m.generate(samples, &mut self.sym);
+            self.sym.clear();
+        }
         // T2 starts clean at its first frame: nothing to discard.
         if let Source::Dvbt(m) = &mut self.modulator {
             let n = m.warmup_symbols();
@@ -429,5 +457,54 @@ mod tests {
         assert!(bytes.len() >= 2_000_000 && bytes.len() < 2_000_000 + 2 * 9000);
         let (rms, _) = stats.level();
         assert!((rms + 12.0).abs() < 0.7, "{rms}");
+    }
+
+    #[test]
+    fn dvbc_bytes_decode_and_keep_the_level() {
+        use decdvbt_core::dvbc::Qam;
+        use decdvbt_rx::dvbc::{DvbcAuto, DvbcState};
+        let mut cfg = TxConfig::new("x.mp4".into());
+        cfg.dvbc = Some(crate::config::DvbcTx {
+            qam: Qam::Qam64,
+            symbol_rate: 6.875e6,
+        });
+        cfg.level_dbfs = -14.0;
+        let (mut g, stats) = generator(&cfg);
+        assert_eq!(g.sample_rate_hz(), 10e6);
+        g.warm_up();
+        let mut bytes = Vec::new();
+        g.fill(&mut bytes, 2 * 1_200_000);
+        // The level asked for, nothing clipped.
+        let iq: Vec<Iq> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| Iq::new(f32::from(c[0] as i8) / 128.0, f32::from(c[1] as i8) / 128.0))
+            .collect();
+        let p = iq.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / iq.len() as f64;
+        assert!(
+            (10.0 * p.log10() + 14.0).abs() < 0.3,
+            "{:.2} dBFS",
+            10.0 * p.log10()
+        );
+        assert_eq!(stats.clipped.load(Ordering::Relaxed), 0);
+        // What a receiver makes of the bytes: the test stream, rate and
+        // constellation found.
+        let mut rx = DvbcAuto::new(10e6, 0.0, None, None);
+        let mut ts = Vec::new();
+        for b in iq.chunks(65_536) {
+            rx.push(b);
+            rx.take_ts(&mut ts);
+        }
+        let s = rx.status();
+        assert_eq!(s.state, DvbcState::Locked, "{s:?}");
+        assert_eq!(s.qam, Some(Qam::Qam64));
+        let good = ts
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .filter(|p| decdvbt_mod::ts::check_test_payload(p.as_slice()).is_some())
+            .count();
+        assert!(good > 1000, "{good} test packets");
     }
 }

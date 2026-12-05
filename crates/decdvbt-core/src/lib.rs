@@ -8,12 +8,14 @@
 //! to T2's own types in M6.
 //!
 //! - [`channel`]: the UHF channel plan, for tuning by channel number.
+//! - [`dvbc`]: DVB-C constellations, differential coding and the pulse.
 //! - [`dvbt`]: DVB-T modulation and code rate, and the C/N each needs.
 //!
 //! See `docs/DESIGN.md` for scope.
 
 pub mod channel;
 pub mod crc;
+pub mod dvbc;
 pub mod dvbt;
 pub mod modcod;
 

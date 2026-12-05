@@ -31,7 +31,6 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use decdvbt_core::channel::{centre_hz, channel_at, channel_label};
-use decdvbt_rx::auto::Standard;
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind,
     pos2, vec2,
@@ -666,6 +665,8 @@ impl App {
     }
 
     fn scan_tick(&mut self) {
+        // Named before the scan is borrowed for writing.
+        let standard_now = self.standard_name();
         let Some(scan) = &mut self.simple.scan else {
             return;
         };
@@ -729,10 +730,7 @@ impl App {
                 if named.is_empty() {
                     scan.log.push(format!("{}: no lock", channel_label(ch)));
                 } else {
-                    let standard = match self.standard {
-                        Standard::Dvbt2 => "DVB-T2",
-                        _ => "DVB-T",
-                    };
+                    let standard = standard_now;
                     scan.log.push(format!(
                         "{}: {standard}, {} services",
                         channel_label(ch),
@@ -1620,15 +1618,7 @@ impl App {
         p.text(
             pos2(cx, head.bottom() - 40.0),
             Align2::LEFT_TOP,
-            format!(
-                "{} · {}",
-                channel_label(self.channel),
-                if self.standard == Standard::Dvbt2 {
-                    "DVB-T2"
-                } else {
-                    "DVB-T"
-                }
-            ),
+            format!("{} · {}", channel_label(self.channel), self.standard_name()),
             FontId::monospace(12.0),
             look.dim,
         );

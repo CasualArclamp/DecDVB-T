@@ -58,6 +58,17 @@ fn grid(m: (usize, &'static str)) -> (usize, f32) {
 /// The grid a snapshot's data cells are on: DVB-T's constellation, or a T2
 /// one (a rotated one only once put back together and turned back).
 fn grid_of(s: &Scopes) -> Option<(usize, &'static str)> {
+    // DVB-C's square constellations are the same grids (32 and 128 are
+    // crosses: no map for them).
+    if let Some(q) = s.dvbc {
+        use decdvbt_core::dvbc::Qam;
+        return match q {
+            Qam::Qam16 => Some((4, "16-QAM")),
+            Qam::Qam64 => Some((8, "64-QAM")),
+            Qam::Qam256 => Some((16, "256-QAM")),
+            Qam::Qam32 | Qam::Qam128 => None,
+        };
+    }
     if let Some(m) = s.modulation {
         return Some(match m {
             Modulation::Qpsk => (2, "QPSK"),
