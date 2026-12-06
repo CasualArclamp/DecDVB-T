@@ -78,6 +78,16 @@ pub struct DecodeArgs {
     /// application) to the folder DIR: `--carousel 4416 out/rb`.
     #[arg(long, num_args = 2, value_names = ["SID", "DIR"])]
     carousel: Vec<String>,
+    /// The signal is DVB-C (cable, EN 300 429), not DVB-T/T2.
+    #[arg(long)]
+    dvbc: bool,
+    /// DVB-C symbol rate, MBd (the NIT's cable delivery descriptor says it;
+    /// 6.9 is the usual one). Found from the signal if not given.
+    #[arg(long)]
+    symbol_rate: Option<f64>,
+    /// DVB-C constellation: 16, 32, 64, 128 or 256 (QAM); found if not given.
+    #[arg(long)]
+    qam: Option<String>,
 }
 
 /// `--carousel`: the service's carousel, made once its PMT is in.
@@ -162,6 +172,145 @@ impl CarouselDump {
     }
 }
 
+/// The DVB-C receiver over the source.
+fn run_dvbc(
+    a: &DecodeArgs,
+    src: &mut dyn decdvbt_io::IqSource,
+    offset: f64,
+    mut out: Option<std::io::BufWriter<std::fs::File>>,
+    mut dump: Option<CarouselDump>,
+) -> Result<()> {
+    use decdvbt_core::dvbc::Qam;
+    use decdvbt_rx::dvbc::DvbcAuto;
+    let qam = match &a.qam {
+        Some(q) => {
+            Some(Qam::parse(q).with_context(|| format!("--qam {q}: 16, 32, 64, 128 or 256"))?)
+        }
+        None => None,
+    };
+    let fs = src.sample_rate();
+    let mut rx = DvbcAuto::new(fs, offset, a.symbol_rate.map(|r| r * 1e6), qam);
+    let mut analyser = TsAnalyser::new();
+    let (mut abs, mut block, mut ts) = (0u64, Vec::new(), Vec::new());
+    let (t0, mut in_rx, mut next_report) = (Instant::now(), Duration::ZERO, 1.0);
+    let mut packets_out = 0u64;
+    let mut handle = |ts: &[u8], analyser: &mut TsAnalyser, packets_out: &mut u64| -> Result<()> {
+        for p in ts.as_chunks::<TS_LEN>().0 {
+            if a.drop_errors && p[1] & 0x80 != 0 {
+                continue;
+            }
+            analyser.packet(p);
+            if let Some(d) = dump.as_mut() {
+                d.packet(analyser, p);
+            }
+            if let Some(w) = out.as_mut() {
+                w.write_all(p)?;
+            }
+            *packets_out += 1;
+        }
+        Ok(())
+    };
+    while (abs as f64) < a.seconds * fs {
+        if src.read(&mut block)? == 0 {
+            break;
+        }
+        let t = Instant::now();
+        rx.push(&block);
+        in_rx += t.elapsed();
+        abs += block.len() as u64;
+        ts.clear();
+        rx.take_ts(&mut ts);
+        handle(&ts, &mut analyser, &mut packets_out)?;
+        let secs = abs as f64 / fs;
+        analyser.tick(block.len() as f64 / fs);
+        if a.progress && secs >= next_report {
+            next_report += 1.0;
+            let st = rx.status();
+            println!(
+                "{secs:5.1} s: DVB-C {}, {}, MER {:.1} dB, RS {} clean / {} fixed / {} lost, {} packets",
+                st.state.name(),
+                st.qam.map_or("?", |q| q.name()),
+                st.mer_db,
+                st.outer.clean,
+                st.outer.corrected,
+                st.outer.uncorrectable,
+                packets_out
+            );
+        }
+    }
+    drop(handle);
+    if let Some(mut w) = out {
+        w.flush()?;
+    }
+    if let Some(d) = &dump {
+        d.finish()?;
+    }
+    let signal_s = abs as f64 / fs;
+    let took = t0.elapsed().as_secs_f64();
+    println!(
+        "{signal_s:.1} s of signal in {took:.2} s ({:.1} % of real time); \
+         the receiver alone {:.0} ms ({:.1} % of real time)",
+        100.0 * took / signal_s,
+        in_rx.as_secs_f64() * 1e3,
+        100.0 * in_rx.as_secs_f64() / signal_s
+    );
+    let st = rx.status();
+    let p = &st.profile;
+    let pct = |d: Duration| 100.0 * d.as_secs_f64() / signal_s;
+    println!(
+        "where the time went (% of real time, one core): front {:.1}, interpolate {:.1}, \
+         matched filter {:.1}, equalise and decide {:.1}, outer {:.1}",
+        pct(p.front),
+        pct(p.interp),
+        pct(p.mf),
+        pct(p.symbols),
+        pct(p.outer)
+    );
+    println!(
+        "DVB-C {} at {:.4} MBd{}: {}{}, {} acquisition(s), MER {:.1} dB, carrier {:+.0} Hz, clock {:+.1} ppm",
+        st.qam.map_or("?", |q| q.name()),
+        st.symbol_rate / 1e6,
+        rx.estimate().map_or(String::new(), |e| format!(
+            " (found: clock line {:.0}x, {:.2} MHz wide)",
+            e.strength,
+            e.width / 1e6
+        )),
+        st.state.name(),
+        if st.inverted {
+            " (spectrum inverted)"
+        } else {
+            ""
+        },
+        st.acquisitions,
+        st.mer_db,
+        st.cfo_hz,
+        st.sco_ppm
+    );
+    let o = &st.outer;
+    println!(
+        "Reed-Solomon: {} blocks, {} clean, {} corrected ({} bytes), {} uncorrectable, \
+         {} loss(es) of sync; error rate into the code {:.2e}",
+        o.blocks,
+        o.clean,
+        o.corrected,
+        o.bytes_fixed,
+        o.uncorrectable,
+        o.losses,
+        o.pre_rs_ber()
+    );
+    println!(
+        "{packets_out} transport packets{}",
+        a.output
+            .as_ref()
+            .map_or(String::new(), |p| format!(" written to {}", p.display()))
+    );
+    summarise(&analyser);
+    if a.guide > 0 {
+        guide(&analyser, a.guide);
+    }
+    Ok(())
+}
+
 /// A transport stream file: the analyser (and carousel) over it.
 fn run_ts(a: &DecodeArgs, mut dump: Option<CarouselDump>) -> Result<()> {
     use std::io::Read;
@@ -224,7 +373,11 @@ pub fn run(a: DecodeArgs) -> Result<()> {
             lna: a.lna,
             vga: a.vga,
         }),
-        source::Tuning { freq_hz, bandwidth },
+        source::Tuning {
+            freq_hz,
+            bandwidth,
+            rate_msps: a.dvbc.then_some(20.0),
+        },
         &a.radio,
     )?;
     let fs = src.sample_rate();
@@ -250,11 +403,11 @@ pub fn run(a: DecodeArgs) -> Result<()> {
         None => None,
     };
 
-    let mut rx = AutoReceiver::with_bandwidth(
-        fs,
-        a.offset + channel_centre.map_or(0.0, |c| c - centre),
-        bandwidth,
-    );
+    let offset = a.offset + channel_centre.map_or(0.0, |c| c - centre);
+    if a.dvbc {
+        return run_dvbc(&a, src.as_mut(), offset, out, dump);
+    }
+    let mut rx = AutoReceiver::with_bandwidth(fs, offset, bandwidth);
     rx.set_plp(a.plp);
     rx.set_realtime(src.is_live());
     let mut analyser = TsAnalyser::new();
@@ -636,6 +789,44 @@ fn summarise(an: &TsAnalyser) {
     if let Some(n) = &r.network.name {
         println!("network: {n}");
     }
+    // The network's multiplexes as its NIT lists them, where it says how
+    // they are sent: by frequency, each once, the first with this stream's
+    // id marked (a NIT can list another network's multiplex under the same
+    // id), forty at most.
+    let mut listed: Vec<(u64, String, u16)> = r
+        .network
+        .transponders
+        .iter()
+        .filter_map(|t| {
+            if let Some(c) = t.cable {
+                Some((c.centre_hz, format!("DVB-C {}", c.describe()), t.ts_id))
+            } else {
+                t.terrestrial
+                    .map(|d| (d.centre_hz, format!("DVB-T {}", d.describe()), t.ts_id))
+            }
+        })
+        .collect();
+    listed.sort_by_key(|l| l.0);
+    listed.dedup_by_key(|l| l.0);
+    if !listed.is_empty() {
+        println!("the network's multiplexes (NIT): {}", listed.len());
+        let mut marked = false;
+        for (hz, what, ts) in listed.iter().take(40) {
+            let this = !marked && Some(*ts) == r.ts_id;
+            marked |= this;
+            println!(
+                "  {:8.3} MHz  {what}  ts {ts:#06x}{}",
+                *hz as f64 / 1e6,
+                if this { "  <- this one" } else { "" }
+            );
+        }
+        if listed.len() > 40 {
+            println!("  ... and {} more", listed.len() - 40);
+        }
+    }
+    if let Some(d) = &r.docsis {
+        docsis(d);
+    }
     println!("{} service(s):", r.programmes.len());
     for p in &r.programmes {
         let streams: Vec<String> = p.streams.iter().map(|s| s.describe()).collect();
@@ -649,6 +840,128 @@ fn summarise(an: &TsAnalyser) {
             )),
             streams.join(", "),
             if p.free_ca { "  [scrambled]" } else { "" }
+        );
+    }
+}
+
+/// A DOCSIS downstream's network metadata (cable internet): its channels and
+/// their use. No user data, nothing of a modem.
+fn docsis(d: &decdvbt_ts::docsis::DocsisReport) {
+    println!(
+        "DOCSIS downstream: {} MAC frames ({} lost and found again), load {:.0} %, \
+         management version {}",
+        d.frames,
+        d.resyncs,
+        100.0 * d.load,
+        d.max_version
+    );
+    if d.data_frames > 0 {
+        println!(
+            "  user data: {} frames, {:.1} MB, {:.0} % encrypted (BPI+), {:.0} % with a DSID; not opened",
+            d.data_frames,
+            d.data_bytes as f64 / 1e6,
+            100.0 * d.encrypted_frames as f64 / d.data_frames as f64,
+            100.0 * d.dsid_frames as f64 / d.data_frames as f64
+        );
+    }
+    let msgs: Vec<String> = d
+        .messages
+        .iter()
+        .map(|(t, name, n)| format!("{name} ({t}) {n}"))
+        .collect();
+    println!("  management messages: {}", msgs.join(", "));
+    if let Some(m) = &d.mdd {
+        println!(
+            "  MAC domain (MDD): this is downstream {}, {} downstream(s), upstreams {:?}, IP {}, early authentication {}",
+            m.this_channel,
+            m.downstreams.len(),
+            m.upstream_ids,
+            m.ip_mode.unwrap_or("?"),
+            m.early_auth.map_or("?", |e| if e { "on" } else { "off" })
+        );
+        for c in &m.downstreams {
+            println!(
+                "    downstream {:>3}  {:8.3} MHz  {}{}{}",
+                c.id,
+                f64::from(c.freq_hz) / 1e6,
+                if c.qam == "OFDM" {
+                    "OFDM (DOCSIS 3.1), PLC here".to_string()
+                } else {
+                    format!("{} annex {}", c.qam, c.annex)
+                },
+                if c.primary { ", primary capable" } else { "" },
+                if c.id == m.this_channel {
+                    "  <- this one"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    for c in &d.ofdm {
+        println!(
+            "    OFDM downstream {:>3}  {:.3}–{:.3} MHz ({:.1} MHz), {}K FFT ({} kHz), \
+             cyclic prefix {}, roll-off {}, interleaving {}, PLC {}, {} pilots, {} notched{}",
+            c.id,
+            f64::from(c.low_hz) / 1e6,
+            f64::from(c.high_hz) / 1e6,
+            f64::from(c.width_hz()) / 1e6,
+            c.fft / 1024,
+            c.spacing_hz / 1000,
+            c.cyclic_prefix.map_or("?".into(), |n| format!("{n}")),
+            c.roll_off.map_or("?".into(), |n| format!("{n}")),
+            c.interleaving_depth.map_or("?".into(), |n| format!("{n}")),
+            c.plc_hz
+                .map_or("?".into(), |f| format!("{:.3} MHz", f64::from(f) / 1e6)),
+            c.pilots,
+            c.notched,
+            match c.primary {
+                Some(true) => ", primary capable",
+                _ => "",
+            }
+        );
+        for p in &c.profiles {
+            let load: Vec<String> = p
+                .loading
+                .iter()
+                .map(|&(b, n)| format!("{n}×{}", decdvbt_ts::docsis::loading_name(b)))
+                .collect();
+            println!(
+                "      profile {:>3}  {:.2} bits/subcarrier, {:.0} Mb/s gross  ({})",
+                p.name(),
+                p.mean_bits,
+                p.gross_bps / 1e6,
+                load.join(", ")
+            );
+        }
+    }
+    for u in &d.upstreams {
+        let bursts: Vec<String> = u
+            .bursts
+            .iter()
+            .map(|(i, m)| format!("IUC {i} {m}"))
+            .collect();
+        println!(
+            "    upstream {:>3}  {}  {}  {} MAPs, {:.1} % granted for data, {} service ids granted{}",
+            u.id,
+            if u.freq_hz > 0 {
+                format!("{:8.3} MHz", f64::from(u.freq_hz) / 1e6)
+            } else {
+                "   ? MHz    ".into()
+            },
+            if u.symbol_rate > 0 {
+                format!("{:.2} MBd", f64::from(u.symbol_rate) / 1e6)
+            } else {
+                "? MBd".into()
+            },
+            u.maps,
+            100.0 * u.utilisation(),
+            u.sids_granted,
+            if bursts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", bursts.join(", "))
+            }
         );
     }
 }

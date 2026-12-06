@@ -34,6 +34,9 @@ pub struct Gains {
 pub struct Tuning {
     pub freq_hz: Option<f64>,
     pub bandwidth: Bandwidth,
+    /// The radio's rate, MS/s, where 10 will not do (cable: 20, so the
+    /// HackRF's filter clears a 6.9 MBd channel's edges).
+    pub rate_msps: Option<f64>,
 }
 
 impl Default for Tuning {
@@ -41,6 +44,7 @@ impl Default for Tuning {
         Tuning {
             freq_hz: None,
             bandwidth: Bandwidth::Mhz8,
+            rate_msps: None,
         }
     }
 }
@@ -534,7 +538,8 @@ pub fn open(
                 radio.radio == Radio::Hackrf || !source.eq_ignore_ascii_case("hackrf"),
                 "`hackrf` names the HackRF: give a channel (C26), or `radio` with --freq, for another --radio"
             );
-            Ok(open_radio(c, 10.0, Some(tuning.bandwidth.narrow()), gains, radio)?.0)
+            let rate = tuning.rate_msps.unwrap_or(10.0);
+            Ok(open_radio(c, rate, Some(tuning.bandwidth.narrow()), gains, radio)?.0)
         }
         None => {
             let path = PathBuf::from(source);

@@ -78,6 +78,11 @@ pub struct Settings {
     /// Bandwidth box's 1.7 MHz picks it, its other widths DVB-T in `mode`.
     pub t2: T2Config,
     pub use_t2: bool,
+    /// Send DVB-C (cable) instead, in this constellation and symbol rate
+    /// (MBd).
+    pub use_dvbc: bool,
+    pub dvbc_qam: decdvbt_core::dvbc::Qam,
+    pub dvbc_rate_mbd: f64,
     pub centre_hz: f64,
     pub loop_input: bool,
     pub source: SourceKind,
@@ -107,6 +112,9 @@ impl Default for Settings {
             mode: crate::modeinfo::presets()[0].mode,
             t2: crate::modeinfo::t2_default().expect("the default T2 mode"),
             use_t2: false,
+            use_dvbc: false,
+            dvbc_qam: decdvbt_core::dvbc::Qam::Qam64,
+            dvbc_rate_mbd: 6.9,
             centre_hz: 546_000_000.0,
             loop_input: true,
             source: SourceKind::Camera,
@@ -284,6 +292,14 @@ impl Settings {
                 .unwrap_or(d.mode),
             t2: get("t2").and_then(|s| parse_t2(&s)).unwrap_or(d.t2),
             use_t2: get("standard").is_some_and(|s| s == "t2"),
+            use_dvbc: get("standard").is_some_and(|s| s == "dvbc"),
+            dvbc_qam: get("dvbc_qam")
+                .and_then(|s| decdvbt_core::dvbc::Qam::parse(&s))
+                .unwrap_or(d.dvbc_qam),
+            dvbc_rate_mbd: get("dvbc_rate")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|r| (0.5..=7.2).contains(r))
+                .unwrap_or(d.dvbc_rate_mbd),
             centre_hz: get("centre_hz")
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|f| (1e6..=6e9).contains(f))
@@ -333,7 +349,19 @@ impl Settings {
             ),
             ("mode", mode_text(&self.mode)),
             ("t2", t2_text(&self.t2)),
-            ("standard", if self.use_t2 { "t2" } else { "dvbt" }.into()),
+            (
+                "standard",
+                if self.use_dvbc {
+                    "dvbc"
+                } else if self.use_t2 {
+                    "t2"
+                } else {
+                    "dvbt"
+                }
+                .into(),
+            ),
+            ("dvbc_qam", self.dvbc_qam.name().into()),
+            ("dvbc_rate", format!("{}", self.dvbc_rate_mbd)),
             ("centre_hz", format!("{:.0}", self.centre_hz)),
             ("loop", on(self.loop_input)),
             ("source", self.source.key().into()),
@@ -387,6 +415,9 @@ mod tests {
             mode: Mode::parse("16qam-3/4-2k-1/16-7mhz").unwrap(),
             t2: parse_t2("2k-1/8-qpsk-3/5").unwrap(),
             use_t2: true,
+            use_dvbc: false,
+            dvbc_qam: decdvbt_core::dvbc::Qam::Qam256,
+            dvbc_rate_mbd: 6.875,
             centre_hz: 618_000_000.0,
             loop_input: false,
             source: SourceKind::Udp,
@@ -404,6 +435,13 @@ mod tests {
             rate: TxRate::Fixed(10_000_000),
         };
         assert_eq!(Settings::from_text(&text_of(&s)), s);
+        // DVB-C as the standard.
+        let c = Settings {
+            use_t2: false,
+            use_dvbc: true,
+            ..s
+        };
+        assert_eq!(Settings::from_text(&text_of(&c)), c);
     }
 
     #[test]

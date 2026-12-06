@@ -323,3 +323,68 @@ mod tests {
         let _ = (Modulation::Qpsk, Rate::R1_2);
     }
 }
+
+// ---- DVB-C ------------------------------------------------------------------
+
+/// A DVB-C test signal.
+#[derive(Debug, Clone)]
+pub struct DvbcSimOptions {
+    pub qam: decdvbt_core::dvbc::Qam,
+    /// Symbol rate, Bd.
+    pub symbol_rate: f64,
+    pub ts_file: Option<PathBuf>,
+    pub seconds: f64,
+    /// The output sample rate, Hz (the modulator makes any rate itself).
+    pub out_rate_hz: f64,
+    pub level_dbfs: f64,
+    /// C/N is against the symbol rate (Es/N0).
+    pub channel: Channel,
+}
+
+/// Make the signal, `sink` taking each block with the level applied.
+pub fn generate_dvbc(
+    o: &DvbcSimOptions,
+    mut sink: impl FnMut(&[Iq]) -> Result<(), String>,
+) -> Result<Summary, String> {
+    let ts: Box<dyn TsSource> = match &o.ts_file {
+        Some(p) => Box::new(FileTs::open(p)?),
+        None => Box::<TestStream>::default(),
+    };
+    let fs = o.out_rate_hz;
+    let mut m = crate::dvbc::DvbcModulator::new(o.qam, o.symbol_rate, fs, ts);
+    let mut sim = ChannelSim::new(&o.channel, fs, 1.0);
+    let mut radio = RadioSim::new(&o.channel, fs, sim.carrier_power(), o.symbol_rate);
+    let gain = (10f64.powf(o.level_dbfs / 20.0) / radio.output_power().sqrt()) as f32;
+    // Past the byte interleaver's filling (twelve packets of zeros, which
+    // would go out as one repeated point).
+    let warm = (12.0 * 204.0 * 8.0 / o.qam.bits() as f64 * fs / o.symbol_rate).ceil() as usize;
+    let mut scrap = Vec::new();
+    m.generate(warm, &mut scrap);
+    let total = (o.seconds * fs).ceil() as u64;
+    let mut s = Summary {
+        symbols: (o.seconds * o.symbol_rate) as usize,
+        gain,
+        out_rate_hz: fs,
+        ..Default::default()
+    };
+    let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+    while s.samples < total {
+        let n = (total - s.samples).min(65_536) as usize;
+        a.clear();
+        b.clear();
+        c.clear();
+        m.generate(n, &mut a);
+        sim.process(&a, &mut b);
+        radio.process(&b, &mut c);
+        for v in &mut c {
+            *v *= gain;
+        }
+        s.samples += c.len() as u64;
+        s.clipped += c
+            .iter()
+            .filter(|v| v.re.abs() >= 1.0 || v.im.abs() >= 1.0)
+            .count() as u64;
+        sink(&c)?;
+    }
+    Ok(s)
+}

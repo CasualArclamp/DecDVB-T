@@ -20,6 +20,7 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Ui, pos2, vec2}
 // of DVB-S2.
 const DVB_T: Color32 = Color32::from_rgb(240, 230, 90);
 const DVB_T2: Color32 = Color32::from_rgb(110, 220, 110);
+const DVB_C: Color32 = Color32::from_rgb(120, 190, 255);
 const HEALTH_OK: Color32 = Color32::from_rgb(110, 220, 110);
 const HEALTH_WARN: Color32 = Color32::from_rgb(240, 200, 80);
 const HEALTH_BAD: Color32 = Color32::from_rgb(230, 110, 110);
@@ -35,9 +36,9 @@ const BAR_DB: (f32, f32) = (0.0, 35.0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standard {
     DvbT,
-    /// Named by the T2 receiver (M6); the card is ready for it.
-    #[allow(dead_code)]
     DvbT2,
+    /// Cable (EN 300 429).
+    DvbC,
 }
 
 impl Standard {
@@ -45,6 +46,7 @@ impl Standard {
         match self {
             Standard::DvbT => "DVB-T",
             Standard::DvbT2 => "DVB-T2",
+            Standard::DvbC => "DVB-C",
         }
     }
 
@@ -52,6 +54,7 @@ impl Standard {
         match self {
             Standard::DvbT => DVB_T,
             Standard::DvbT2 => DVB_T2,
+            Standard::DvbC => DVB_C,
         }
     }
 }

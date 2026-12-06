@@ -102,6 +102,17 @@ pub fn summary(mode: &Mode) -> ModeSummary {
     }
 }
 
+/// The same for DVB-C: the stream the carrier holds and the C/N its
+/// constellation needs (RS(204,188) only: Es/N0 for a pre-RS BER of 2e-4).
+pub fn dvbc_summary(c: &decdvbt_tx::config::DvbcTx) -> ModeSummary {
+    let bitrate = c.qam.useful_bitrate(c.symbol_rate);
+    ModeSummary {
+        bitrate,
+        qef_cn_db: Some(c.qam.required_es_n0_db() as f32),
+        profile: VideoProfile::for_rate(bitrate.floor() as u64),
+    }
+}
+
 /// The same for a DVB-T2 mode.
 pub fn t2_summary(c: &T2Config) -> ModeSummary {
     let bitrate = c.ts_rate_bps();

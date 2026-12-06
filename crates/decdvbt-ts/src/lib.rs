@@ -9,11 +9,14 @@
 //! - [`backlog`]: the stream since its last keyframe, for a player that
 //!   starts now.
 //! - [`udp`]: transport packets carried in UDP, found in an IP stream.
+//! - [`docsis`]: a DOCSIS downstream's network metadata (cable internet:
+//!   its channels and their use; no user data).
 //! - [`dsmcc`], [`biop`]: DSM-CC object carousels (the UK's MHEG-5
 //!   interactive services) as a file tree.
 
 pub mod backlog;
 pub mod biop;
+pub mod docsis;
 pub mod dsmcc;
 pub mod epg;
 pub mod huffman;

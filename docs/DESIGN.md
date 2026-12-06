@@ -232,3 +232,217 @@ Added end to end (modulator, transmitter, receiver, both apps). The decisions:
   0–25 dB over the floor, trails (points 12 dB over the floor, fading over 10 or
   60 s); echoes 16 dB over the floor beyond ±15 Hz and 0.4 km, lettered on the map
   and listed with range, Doppler and bistatic speed.
+
+## 10. DVB-C (2026-11-28)
+
+Cable (EN 300 429): one QAM carrier, no inner code. The outer chain (energy
+dispersal, RS(204,188), the I = 12 byte interleaver) is DVB-T's, so
+`decdvbt-fec::outer`, the modulator's `OuterEncoder` and the receiver's
+`OuterDecoder` are used as they are. New:
+
+- **`decdvbt-core::dvbc`**: the five constellations (16 to 256) with their bit
+  labels, quadrant 1 tabulated (32, 128) or Gray per axis with the axes' bits
+  interleaved (16, 64, 256; figure 8's 256-QAM sub-quadrants are that pattern),
+  the other quadrants turned by π/2 (table 1); a grid-table slicer; the
+  differential coding of I_k Q_k (§8) as quadrant arithmetic, checked against
+  the Boolean expressions; the RRC pulse at α = 0.15.
+- **`decdvbt-mod::dvbc`**: the modulator, the pulse evaluated at each output
+  sample's time from a fine table, so any output rate with no resampler.
+  `decdvbt modulate --dvbc 256 --symbol-rate 6.9` (C/N then against the symbol
+  rate, Es/N0); `sim::generate_dvbc`.
+- **`decdvbt-rx::dvbc`**: the receiver. Front (DDC only when the radio is
+  faster than two samples a symbol), the Kaiser-sinc interpolator to 2 samples a
+  symbol, matched filter, AGC, Gardner timing (a slow loop: at α = 0.15 the
+  detector is weak and noisy), a T/2 equaliser (32 taps, 8 of them pre-cursor:
+  echoes to ~1.6 µs at 6.9 MBd), blind (CMA, a coarse-to-fine step) and then
+  decision-directed; carrier from the fourth power (a line at 4·Δf for any QAM;
+  windowed phases refine it), the constellation chosen by MER margin over what
+  each needs; a decision-directed PLL. No lock or no transport stream sends it
+  back to the blind equaliser (a failed constellation is struck off the next
+  search). `decdvbt decode --dvbc [--symbol-rate 6.9] [--qam 256]`.
+
+What was learnt tuning it on the loopback tests (`crates/decdvbt-rx/tests/
+dvbc_loopback.rs`: every constellation blind through a cable echo profile,
+64-QAM at 20 MS/s with a neighbour channel):
+
+- The equaliser must not start before the AGC has settled: the matched filter
+  starts on zeros, the AGC then over-amplifies, and the CMA's coarse step bends
+  the taps so far that 256-QAM came out at 21 dB instead of 27 and the
+  decision-directed stage could not recover.
+- The loops are wide while the blind equaliser converges and narrow once
+  decisions are made; wide Gardner and PLL loops capped 256-QAM's MER at 24 dB.
+
+CPU (Ryzen, release, 256-QAM 6.9 MBd at 10 MS/s): ~50 % of a core, of which the
+symbol loop (equaliser, carrier, decisions) ~28, interpolator ~8, matched filter
+~7, outer ~5. The equaliser runs planar with an AVX2/FMA build chosen at run
+time; the rest of the symbol loop is the serial decision→PLL→next-symbol chain.
+
+**Live test (2026-11-28, HackRF One on a house cable feed).** The band, from
+`examples/cable_survey` (a sweep at 20 MS/s) and the clock line of |x|² per
+channel: EuroDOCSIS at 6.952 MBd on 162–250 MHz, DVB-C on 306–570 MHz in an 8
+MHz raster at 6.900 MBd (256-QAM), 6.875 and 6.111 MBd (64-QAM). Every 64-QAM
+multiplex decodes (314, 370, 378, 402, 434, 442, 466 MHz; MER 22–24 dB, a few
+per cent of RS blocks uncorrectable); 370 MHz is an Axing head-end's network
+with 10 services (TELE 5, DMAX, SPORT1, …). The 256-QAM multiplexes do not:
+24–25 dB is what arrives, 256-QAM wants 27–28. What was found on the way:
+
+- **The HackRF's DC offset** sits in the middle of a centre-tuned channel and
+  passes the matched filter and the equaliser untouched; a running DC blocker
+  in front took 370 MHz from MER 18.7 (no packets) to 23.3 dB (decoding).
+- **The gains**: the C/N between a channel and the empty 254–302 MHz gap grows
+  with the front-end gain up to the RF amp on and LNA 24–32 (~31 dB) and gets
+  worse past it (LNA 40 lifts the gap: intermodulation). `--amp --lna 32 --vga
+  8` at 20 MS/s. With the whole cable band at its input the HackRF's own
+  dynamic range is the limit; a channel filter or a better radio is the way to
+  256-QAM.
+- **What unlocked symbols read**: points spread over the decision cells give
+  a MER of 11.8 (16-QAM) to 24.1 dB (256-QAM). The first version took 24 dB on
+  256-QAM's grid as a carrier (its loss threshold, 27 − 6, was under it) and
+  chose the constellation by margin over need, which favours the dense ones on
+  noise. Both now count from `Qam::random_mer_db`.
+- Not the cause (each measured on captures): phase noise (the fourth-power line
+  of the equalised symbols is as sharp as on a simulated signal; the error is
+  isotropic and does not grow with the radius), I/Q imbalance (a widely linear
+  equaliser's conjugate taps stay at zero), long echoes (nothing above −44 dB
+  past 1.5 µs), dropped USB buffers (none).
+- The transport stream lock is given 2 M symbols (0.3 s): a real channel's
+  decision-directed equaliser takes far longer than the loopback tests'.
+
+Tools: `decdvbt-cli` examples `cable_survey` (PSD of a band in 1 MHz cells
+with the ADC level) and `hackrf_record` (a cs8 capture at any centre, gains,
+rate and baseband filter, with dropped buffers counted); `decdvbt-rx` example
+`dvbc_file` (the receiver over a capture, the scope symbols and taps dumped).
+
+**Engine and GUI (2026-11-28).**
+
+- **The cable raster** is a channel plan, `Plan::Cable` (`--country cable`,
+  "Cable (DVB-C)" in the GUI's country box): 8 MHz from 114 to 858 MHz,
+  channel n at 106 + 8·n MHz; S21–S41 (306–466) and C21–C69 (474–858) named,
+  the slots under 306 MHz by their frequency ("162"). Picking it is what puts
+  the receiver on cable; the band scan, the channel box and `scan` follow the
+  plan. The terrestrial plans' learnt channel offsets and the automatic
+  centring are left out on cable (its channels sit exactly on the raster and
+  touch: no block edge to find; and its channel numbers are not theirs).
+- **The symbol rate is found** (`dvbc::estimate_symbol_rate`, `DvbcAuto`):
+  the channel cut out at its −10 dB width, the clock line of |x|² looked for
+  between 0.70 and 1.05 of that width (folded back where the radio's rate is
+  under twice it), parabolic to a few baud; 2^19 samples. On the live feed
+  every DVB-C channel's rate came out right (6.900, 6.875, 6.111 MBd; the
+  line 40 to 190 times its window's median), and EuroDOCSIS's 6.952. A rate
+  that gives no packets in six acquisitions is looked for again.
+- **The engine** has `Command::Cable(Option<CableAsk>)` (rate and QAM, each
+  found when `None`); `Decode` then runs `DvbcAuto` instead of the
+  `AutoReceiver`, and `DecoderUpdate::dvbc` carries its status. The DVB-T
+  sounder rests on cable.
+- **Scopes**: the matched filter's symbols before the equaliser, the
+  equaliser's output before the carrier is taken out, and the symbols decided
+  on with the constellation's points (`Scopes::dvbc`; the error maps take the
+  square ones). **The channel plots** come from the equaliser's taps
+  (`channel_from_taps`): the response is 1/W(f) to ±Rs/2 (in the roll-off
+  beyond, 1/W is noise), its group delay, and the impulse response under a
+  Hann window (the band's hard edges ring at −13 dB otherwise), with the
+  strongest echoes and the equaliser's reach as the "guard".
+- **The card**: DVB-C, the QAM, the rate (found or set), the receiver's state,
+  carrier and clock offsets, the RS figures, and the MER as the C/N.
+- `Locked` means the RS code has corrected blocks in the last 20 000 symbols,
+  not only that the sync bytes are there (they are found at error rates the
+  code cannot undo: 256-QAM on the live feed read "locked" with every block
+  lost).
+- **20 MS/s on cable** for a HackRF (the GUI switches to it with the cable
+  plan, `decode --dvbc` and `scan --country cable` use it): at 10 MS/s its
+  filter cuts a 6.9 MBd channel's edges, the equaliser lifts them with the
+  noise, and S29 lost 53 % of its RS blocks against 4 % at 20 MS/s.
+- **The band scan** pauses the cable receiver (it would start again on every
+  channel, the rate found anew each time, and take the time the scan's
+  spectrum rows need: 2 s a channel instead of 1). The strip names every
+  slot that fits ("S21", "C34", "162").
+
+**The open points, done (2026-11-29).**
+
+- **Spectral inversion**: a mirrored spectrum (I and Q swapped) gives the
+  conjugate constellation, on which timing, the blind equaliser and the
+  carrier all work and the grid looks clean; only the labels are mirrored,
+  so no sync byte comes. When the carrier is clean and no RS block has ever
+  been good, the receiver tries the other spectrum after 300 000 symbols (2 M
+  otherwise), before it strikes the constellation off (`DvbcStatus::inverted`,
+  "spectrum inverted" on the card and in `decode`). On the live feed the
+  EuroDOCSIS downstream at 162 MHz is sent mirrored: it now locks (64-QAM
+  6.952 MBd, PID 0x1FFE: DOCSIS MAC frames, not decoded further).
+- **The cable delivery descriptor (0x44)** is read from the NIT
+  (`psi::CableDelivery`: centre and symbol rate in BCD, the constellation,
+  FEC outer/inner). The live network's NIT (Axing) lists every multiplex with
+  what the receiver had found on its own (370 MHz 64-QAM 6.875 MBd, 402 MHz
+  6.111, 338 MHz 256-QAM 6.9, …). `decode` prints the list (by frequency,
+  forty at most), the TS analyser shows it, and the GUI keeps what every NIT
+  says: tuning a cable channel it describes, with rate and QAM on auto, gives
+  the receiver its values (no search); a hint that does not lock in six tries
+  is dropped. It is chosen once a tuning, so a NIT arriving on the channel in
+  hand does not restart the receiver.
+- **The front at 20 MS/s**: a half-band decimator (`decdvbt_dsp::halfband`,
+  23 taps not zero, 68 dB where it would fold) to 10 MS/s where that still
+  holds the channel, and the DC offset taken out as a block's mean (smoothed
+  over blocks) instead of a per-sample filter: 21.6 → 8.2 % of a core on the
+  370 MHz capture, the whole receiver 82 → 67 %, MER and RS figures the same.
+- **The symbol rate's search** takes its level from the spectrum's smoothed
+  peak near the middle (a median over a fixed ±1 MHz was the noise's for a
+  narrow channel): 0.5 to 6.952 MBd are found at 2, 10 and 20 MS/s (tests at
+  0.5, 1.74, 3.48, 6.111, 6.875, 6.9; live 6.111 to 6.952).
+- **The transmitter sends DVB-C** (`TxConfig::dvbc`, the TX app's Standard
+  box, `decdvbt-tx --dvbc 256 --symbol-rate 6.9`): the modulator makes the
+  radio's rate itself (native: the lowest of 2–20 MS/s with a quarter to
+  spare: 10 MS/s for 6.9 MBd), the NIT carries the cable delivery descriptor,
+  the safety model is the TX's (arm, licence, cable and attenuator). The
+  modulator is a polyphase table now (512 phases × 25 taps, the vector dot
+  product): 99 → 29 % of a core at 10 MS/s. A test decodes the TX's own cs8
+  bytes with the receiver.
+
+**DOCSIS metadata (2026-11-29).** A DOCSIS downstream (cable internet) is
+J.83 Annex A like DVB-C, so the receiver decodes its transport stream; PID
+0x1FFE carries its MAC frames (`decdvbt-ts::docsis`, read by `TsAnalyser`,
+`TsReport::docsis`). **Network metadata only**: the user data is never opened,
+and what identifies a modem (its MAC address in RNG-RSP, the service ids in
+MAP) is only ever counted. Read: SYNC, UCD (each upstream's frequency,
+symbol rate, mini-slot, burst modulations), MAP (the share of an upstream
+granted for data, and how many service ids were), MDD (the MAC domain's
+downstream list with frequency, QAM, annex and primary capability, its
+upstreams, the IP provisioning mode, early authentication), and of the
+user data only how many frames and bytes there were, how many carry the
+privacy element (BPI+) and a DSID. The load is the share of the channel's
+clean payload bytes that are not stuffing (whole frames would undercount: a
+long data frame spans eight packets, and one bad packet loses it).
+
+Checked on the live feed's 162 MHz downstream: the HCS is CRC-16/X.25 (it
+matched 4917 of 5086 headers; the rest were in RS blocks that did not
+correct), the LLC length is the management body's length less 18 bytes in
+every one of 8645 messages (a second check besides the HCS: the search a
+byte at a time through damaged stretches passes the HCS by chance once in
+65 536). What it says: DOCSIS 3.0, 12 downstreams 162–250 MHz (64-QAM, annex
+A, all primary capable), 8 upstreams 31.4–57 MHz at 2.56 MBd QPSK, 5–15 % of
+their mini-slots granted for data, IPv4 only, about 30 % downstream load, a
+third of the data frames encrypted. `decode` prints it; the GUI's transport
+stream window has a DOCSIS tab (and shows it in place of the empty service
+list), and the card says the channel is cable internet.
+
+**DOCSIS 3.1 OCD/DPD (2026-11-29).** An OFDM downstream is announced on the
+SC-QAM channels of its MAC domain too: the MDD marks it (its list entry has
+OFDM PLC parameters, sub-TLV 7, and its frequency is the PLC's), the OCD
+gives its layout and each DPD one profile's bit loading. Read (the encodings
+as Wireshark's DOCSIS dissector has them, MULPI 3.1 not at hand): the OCD's
+FFT size (4K at 50 kHz, 8K at 25 kHz), cyclic prefix and roll-off (as
+samples at 204.8 MHz), subcarrier 0's frequency, the interleaving depth, the
+subcarrier assignments (ranges, every-other ranges and lists) of the
+excluded subcarriers, the continuous pilots and the PLC, primary
+capability. From these: the occupied band (lowest to highest subcarrier
+not excluded), the notches inside it, the PLC's frequency. A DPD's
+assignments (TLV 5, a default or specific ranges and lists) and vectors (TLV
+6, a 16-bit length, a nibble a subcarrier) give each data subcarrier its
+modulation code, which is its bits (2 QPSK … 14 16384-QAM); a profile's
+loading, mean bits and gross rate (bits a symbol over the symbol with its
+prefix, before LDPC and the scattered pilots) follow. Version 5 messages in
+parts (the multipart byte: last part's number high, this part's low) are put
+together; an OCD or DPD of an older version is taken for a misread header
+and dropped. Tested on constructed messages only: the live network carries
+no OFDM channel (its MDD lists 12 SC-QAM downstreams, management version 4).
+
+Not yet: the GUI's NIT hint only from NITs seen in this run (not kept
+between runs).

@@ -49,12 +49,15 @@ use std::time::{Duration, Instant};
 use decdvbt_core::channel::{
     all_channels, bandwidth_hz, centre_hz, channel_at, channel_label, parse_channel,
 };
+use decdvbt_core::dvbc::Qam;
 use decdvbt_core::dvbt::{Bandwidth, Mode};
 use decdvbt_engine::{
-    Command, CpuGauge, FrontEndSettings, Outputs, Row, Stats, TsView, signal_block, spectral_cn_db,
+    CableAsk, Command, CpuGauge, FrontEndSettings, Outputs, Row, Stats, TsView, signal_block,
+    spectral_cn_db,
 };
 use decdvbt_io::{RtlGains, name_hint};
 use decdvbt_rx::auto::Standard;
+use decdvbt_rx::dvbc::{DvbcState, DvbcStatus};
 use decdvbt_rx::receiver::ReceiverStatus;
 use decdvbt_rx::sounder::Geometry;
 use decdvbt_rx::t2::receiver::{T2Status, s1_name};
@@ -159,6 +162,8 @@ struct Options {
     bottom_given: bool,
     fps_given: bool,
     decode_given: bool,
+    /// `--country`: the channel plan for this run (not saved).
+    country: Option<decdvbt_core::channel::Plan>,
     /// What was kept from the last run.
     kept: remember::Saved,
 }
@@ -238,12 +243,21 @@ impl Options {
             bottom_given: false,
             fps_given: false,
             decode_given: false,
+            country: None,
             kept: remember::Saved::default(),
         };
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             let mut value = |what: &str| args.next().ok_or(format!("{a} needs {what}"));
             match a.as_str() {
+                "--country" => {
+                    let v = value("eu, uk, au or cable")?;
+                    let p = decdvbt_core::channel::Plan::parse(&v)
+                        .ok_or(format!("--country: eu, uk, au or cable, not {v}"))?;
+                    // At once, so a --channel after it is read in its plan.
+                    decdvbt_core::channel::set_plan(p);
+                    o.country = Some(p);
+                }
                 "--channel" => {
                     let v = value("a channel, e.g. C26")?;
                     o.channel = Some(parse_channel(&v).ok_or(format!("not a channel: {v}"))?);
@@ -334,6 +348,11 @@ impl Options {
             }
         }
         let kept = remember::Saved::load();
+        // The command line's plan over the one saved (the saved channel was
+        // checked against the saved plan: under another it may not exist).
+        if let Some(p) = o.country {
+            decdvbt_core::channel::set_plan(p);
+        }
         // The view as it was left, where the command line said nothing; a
         // screenshot, which has to come out the same each time, keeps none.
         if o.screenshot.is_none() {
@@ -597,6 +616,19 @@ struct App {
     /// The S1 of a T2 P1 seen whose frames are not decoded (MISO, T2-Lite):
     /// the card says so while nothing locks.
     t2_unsupported: Option<u8>,
+    /// Cable: the cable receiver's status, and what it is told (the symbol
+    /// rate in MBd and the constellation, each found when `None`), with what
+    /// was last sent to the engine.
+    dvbc: Option<Box<DvbcStatus>>,
+    cable_rate: Option<f64>,
+    cable_qam: Option<Qam>,
+    cable_sent: Option<Option<CableAsk>>,
+    /// Cable multiplexes as the NITs seen so far describe them, by centre
+    /// (kHz), and what that gave the frequency tuned (asked once a tuning,
+    /// so a NIT arriving on the channel in hand does not restart it; `None`
+    /// once it has failed there).
+    cable_nit: HashMap<u64, decdvbt_ts::psi::CableDelivery>,
+    cable_hint: Option<(f64, Option<decdvbt_ts::psi::CableDelivery>)>,
     dec_packets: u64,
     dec_rate: Option<(u64, Instant, f64)>,
     started: Instant,
@@ -733,8 +765,11 @@ impl App {
         let mut channel = opts.channel.or(kept.channel).unwrap_or(26);
         let sdr = sdr::SdrSettings::load();
         let offsets = load_offsets();
+        // Cable channels sit on their raster (and their numbers are not the
+        // terrestrial ones the offsets were learnt for).
+        let cable = decdvbt_core::channel::plan().is_cable();
         let mut tune_hz = centre_hz(channel).map_or(0.0, |c| {
-            c + if sdr.auto_centre {
+            c + if sdr.auto_centre && !cable {
                 offsets.get(&channel).copied().unwrap_or(0.0)
             } else {
                 0.0
@@ -871,6 +906,12 @@ impl App {
             standard: Standard::Searching,
             dec2: None,
             t2_unsupported: None,
+            dvbc: None,
+            cable_rate: prefs::get("cable_rate").and_then(|r| r.parse().ok()),
+            cable_qam: prefs::get("cable_qam").and_then(|q| Qam::parse(&q)),
+            cable_sent: None,
+            cable_nit: HashMap::new(),
+            cable_hint: None,
             dec_packets: 0,
             dec_rate: None,
             stats: Stats::default(),
@@ -1101,6 +1142,7 @@ impl App {
                 self.dec = ReceiverStatus::default();
                 self.card_held = None;
                 (self.standard, self.dec2, self.t2_unsupported) = (Standard::Searching, None, None);
+                self.dvbc = None;
                 self.dec_packets = 0;
                 self.dec_rate = None;
                 self.reset_stream();
@@ -1226,6 +1268,7 @@ impl App {
         self.reset_stream();
         self.dec = ReceiverStatus::default();
         (self.standard, self.dec2, self.t2_unsupported) = (Standard::Searching, None, None);
+        self.dvbc = None;
         let rates = rates_for(bw);
         if !rates.contains(&self.rate_msps) {
             self.rate_msps = rates[0];
@@ -1261,12 +1304,75 @@ impl App {
             .filter(|_| !self.bandwidth.narrow())
     }
 
+    /// Whether the cable receiver is the one running (the cable channel plan
+    /// is chosen).
+    fn cable(&self) -> bool {
+        decdvbt_core::channel::plan().is_cable()
+    }
+
+    /// The standard as the screens name it.
+    fn standard_name(&self) -> &'static str {
+        if self.cable() {
+            "DVB-C"
+        } else if self.standard == Standard::Dvbt2 {
+            "DVB-T2"
+        } else {
+            "DVB-T"
+        }
+    }
+
+    /// Tell the engine to receive cable while the cable plan is chosen, with
+    /// the symbol rate and constellation picked (it restarts the receiver).
+    fn sync_cable(&mut self) {
+        let Some(s) = &self.session else { return };
+        // What a NIT says of the frequency tuned, decided once a tuning; a
+        // hint that has not locked in six tries is dropped for a search.
+        let vfo = self.vfo_hz.unwrap_or(self.centre_hz);
+        if self.cable() && self.cable_hint.map(|h| h.0) != Some(vfo) {
+            let hint = self
+                .cable_nit
+                .values()
+                .find(|c| (c.centre_hz as f64 - vfo).abs() < 100e3)
+                .copied();
+            self.cable_hint = Some((vfo, hint));
+        }
+        if let (Some((v, Some(_))), Some(st)) = (self.cable_hint, &self.dvbc)
+            && st.acquisitions >= 6
+            && st.state != DvbcState::Locked
+            && st.outer.packets == 0
+        {
+            self.cable_hint = Some((v, None));
+        }
+        let hint = self.cable_hint.and_then(|h| h.1);
+        let ask = self.cable().then(|| CableAsk {
+            symbol_rate: self
+                .cable_rate
+                .map(|r| r * 1e6)
+                .or(hint.map(|h| h.symbol_rate)),
+            qam: self.cable_qam.or(hint.and_then(|h| h.qam)),
+        });
+        if self.cable_sent != Some(ask) {
+            s.rx.send(Command::Cable(ask));
+            if self.cable_sent.is_some() {
+                self.reset_stream();
+            }
+            self.cable_sent = Some(ask);
+            self.dvbc = None;
+            self.card_held = None;
+            self.dec_packets = 0;
+            self.dec_rate = None;
+        }
+    }
+
     /// Ask the engine to decode the signal under the VFO while the decode
     /// switch is on, and to stop when it is not.
     fn sync_decoder(&mut self) {
         let Some(s) = &self.session else { return };
-        let want = self
-            .decode
+        // On cable the receiver rests while the band scan borrows the radio:
+        // it would start again on every channel (the symbol rate found anew
+        // each time) and take the time the scan's spectrum rows need.
+        let scanning = self.cable() && self.band_scan.running();
+        let want = (self.decode && !scanning)
             .then(|| {
                 self.vfo_hz
                     .or((self.centre_hz > 0.0).then_some(self.centre_hz))
@@ -1279,6 +1385,7 @@ impl App {
                 self.dec = ReceiverStatus::default();
                 self.card_held = None;
                 (self.standard, self.dec2, self.t2_unsupported) = (Standard::Searching, None, None);
+                self.dvbc = None;
                 self.dec_packets = 0;
                 self.dec_rate = None;
                 self.reset_stream();
@@ -1325,6 +1432,12 @@ impl App {
         if self.ts_at.elapsed() >= Duration::from_millis(250) {
             self.ts_at = Instant::now();
             self.ts = s.rx.ts_view();
+            // Cable multiplexes the NIT describes, for the next tuning.
+            for t in &self.ts.report.network.transponders {
+                if let Some(c) = t.cable {
+                    self.cable_nit.insert(c.centre_hz / 1000, c);
+                }
+            }
         }
         // The guide window and simple mode (its guide and banner) read it.
         if (self.epg_window.open || self.simple.on)
@@ -1513,10 +1626,70 @@ impl App {
         }
     }
 
+    /// Cable's controls in place of the width (always 8 MHz on cable): the
+    /// symbol rate and the constellation, each found from the signal by
+    /// default.
+    fn cable_controls(&mut self, ui: &mut egui::Ui) {
+        const RATES: [f64; 5] = [6.9, 6.875, 6.111, 6.952, 5.217];
+        let mut rate = self.cable_rate;
+        egui::ComboBox::from_id_salt("cable_rate")
+            .selected_text(rate.map_or("rate: auto".to_string(), |r| format!("{r} MBd")))
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut rate, None, "auto (found)");
+                for r in RATES {
+                    ui.selectable_value(&mut rate, Some(r), format!("{r} MBd"));
+                }
+            })
+            .response
+            .on_hover_text(
+                "The cable multiplex's symbol rate. Auto reads it off the signal (the \
+                 clock line of its squared magnitude); 6.9 MBd is the usual one, 6.875 and \
+                 6.111 are common too, 6.952 is EuroDOCSIS (cable internet, not TV).",
+            );
+        let mut qam = self.cable_qam;
+        egui::ComboBox::from_id_salt("cable_qam")
+            .selected_text(qam.map_or("QAM: auto", |q| q.name()))
+            .width(84.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut qam, None, "auto (found)");
+                for q in Qam::ALL {
+                    ui.selectable_value(&mut qam, Some(q), q.name());
+                }
+            })
+            .response
+            .on_hover_text(
+                "The constellation. Auto takes the one the equalised symbols sit on \
+                 best; 256-QAM needs about 27 dB of MER, 64-QAM about 21.",
+            );
+        if rate != self.cable_rate {
+            self.cable_rate = rate;
+            prefs::set("cable_rate", &rate.map_or(String::new(), |r| r.to_string()));
+        }
+        if qam != self.cable_qam {
+            self.cable_qam = qam;
+            prefs::set("cable_qam", qam.map_or("", |q| q.name()));
+        }
+    }
+
     /// Switch the country's channel plan: remember it, and move to the
     /// channel of the new plan nearest the frequency in use.
     fn set_country(&mut self, plan: decdvbt_core::channel::Plan) {
         decdvbt_core::channel::set_plan(plan);
+        if plan.is_cable() {
+            // Cable channels are 8 MHz; the width box is not shown there.
+            self.set_bandwidth(Bandwidth::Mhz8);
+            // A HackRF at 10 MS/s cuts a cable channel's edges with its own
+            // filter (7.9 MHz of 6.9 MBd in its 7.5): the equaliser lifts
+            // them back and the noise with them, 3 dB of MER on a live feed.
+            // At 20 MS/s the filter is clear of them.
+            if self.kind == SourceKind::HackRf && self.rate_msps < 20.0 {
+                self.rate_msps = 20.0;
+                if self.session.is_some() {
+                    self.start();
+                }
+            }
+        }
         prefs::set("country", plan.code());
         if centre_hz(self.channel).is_none() {
             let here = self.vfo_hz.unwrap_or(self.tune_hz);
@@ -1601,7 +1774,9 @@ impl App {
     /// on, the offset found for it.
     fn channel_hz(&self, n: u8) -> Option<f64> {
         let nominal = centre_hz(n)?;
-        let off = if self.sdr.auto_centre {
+        // Cable channels sit exactly on their raster; the offsets learnt are
+        // the terrestrial plan's (whose channel numbers these are not).
+        let off = if self.sdr.auto_centre && !self.cable() {
             self.cur_offsets().get(&n).copied().unwrap_or(0.0)
         } else {
             0.0
@@ -1677,8 +1852,9 @@ impl App {
             return;
         }
         // The plan's offsets are the UHF raster's: a narrow signal is where
-        // it is tuned.
-        if self.bandwidth.narrow() {
+        // it is tuned, and so is a cable channel (on its raster exactly, its
+        // neighbours touching it: there is no block edge to find).
+        if self.bandwidth.narrow() || self.cable() {
             self.centre_checked = true;
             return;
         }
@@ -1987,6 +2163,7 @@ impl App {
             self.standard = u.standard;
             self.dec2 = u.t2;
             self.t2_unsupported = u.t2_unsupported;
+            self.dvbc = u.dvbc;
             self.dec_packets = u.packets;
             if self.bottom == Bottom::Maps {
                 if let Some(c) = &u.scopes {
@@ -2141,6 +2318,9 @@ impl App {
     }
 
     fn card(&self) -> card::Card {
+        if self.cable() {
+            return self.dvbc_card();
+        }
         // What the receiver has read from the TPS wins, then what the sounder
         // has read of the signal (the FFT size and the guard interval), then
         // an assumption.
@@ -2224,6 +2404,118 @@ impl App {
             active: self.session.is_some(),
             network: self.network_name(),
             note: None,
+        }
+    }
+
+    /// The card for cable: what the DVB-C receiver has found and measured.
+    fn dvbc_card(&self) -> card::Card {
+        let kv = |k: &str, v: String| (k.to_string(), v);
+        let st = self.dvbc.as_deref().filter(|_| self.decode);
+        let carrier = st.is_some_and(|s| matches!(s.state, DvbcState::Carrier | DvbcState::Locked));
+        let mut details = Vec::new();
+        if let Some(s) = st {
+            let from_nit = self.cable_rate.is_none() && self.cable_hint.and_then(|h| h.1).is_some();
+            if s.symbol_rate > 0.0 {
+                details.push(kv(
+                    "symbol rate",
+                    format!(
+                        "{:.4} MBd{}",
+                        s.symbol_rate / 1e6,
+                        if from_nit {
+                            " (NIT)"
+                        } else if self.cable_rate.is_none() {
+                            " (found)"
+                        } else {
+                            ""
+                        }
+                    ),
+                ));
+            }
+            details.push(kv(
+                "receiver",
+                format!(
+                    "{}{}",
+                    s.state.name(),
+                    if s.inverted {
+                        ", spectrum inverted"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+            if carrier {
+                details.push(kv("carrier", format!("{:+.1} kHz", s.cfo_hz / 1e3)));
+                details.push(kv("clock", format!("{:+.1} ppm", s.sco_ppm)));
+            }
+            if s.state == DvbcState::Locked {
+                if let Some(r) = self.ts_mbps() {
+                    details.push(kv("stream", format!("{r:.2} Mbit/s")));
+                }
+                let o = &s.outer;
+                details.push(kv(
+                    "RS blocks",
+                    format!(
+                        "{} fixed · {} lost",
+                        o.corrected + o.uncorrectable,
+                        o.uncorrectable
+                    ),
+                ));
+                details.push(kv("before RS", format!("{:.1e} BER", o.pre_rs_ber())));
+            }
+            if carrier {
+                details.push(kv_mer(s.mer_db));
+            }
+        }
+        let qam = st.and_then(|s| s.qam).filter(|_| carrier);
+        // A DOCSIS downstream has no TV services: say what it is instead.
+        let note = self
+            .ts
+            .report
+            .docsis
+            .as_ref()
+            .filter(|_| self.decode)
+            .map(|d| {
+                format!(
+                    "Cable internet (DOCSIS{}): {}{}, {} upstream(s), load {:.0} %. \
+                     No TV services; the transport stream window's DOCSIS tab has its network.",
+                    match d.max_version {
+                        5.. => " 3.1",
+                        4 => " 3.0",
+                        _ => "",
+                    },
+                    d.mdd
+                        .as_ref()
+                        .map_or("downstreams not announced yet".into(), |m| {
+                            format!("{} downstream(s)", m.downstreams.len())
+                        }),
+                    if d.ofdm.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} OFDM", d.ofdm.len())
+                    },
+                    d.upstreams.len(),
+                    100.0 * d.load
+                )
+            });
+        card::Card {
+            standard: Some(card::Standard::DvbC),
+            assumed: false,
+            name: qam.map(|q| q.name().to_string()),
+            qef_db: qam.map(|q| q.required_es_n0_db() as f32),
+            details,
+            // The MER once the carrier is in (for a single carrier it is the
+            // C/N the decisions see), else the spectrum's estimate.
+            cn_db: if carrier {
+                st.map(|s| s.mer_db)
+            } else {
+                self.cn_db
+            },
+            cn_source: if carrier { "MER" } else { "spectrum" },
+            channel: self.card_channel(),
+            freq_hz: self.vfo_hz,
+            active: self.session.is_some(),
+            network: self.network_name(),
+            note,
         }
     }
 
@@ -2415,6 +2707,9 @@ impl App {
             if before != self.kind && running {
                 self.stop();
             }
+            if self.cable() {
+                self.cable_controls(ui);
+            } else {
             // The channel's width: what the receiver looks for (both
             // sources).
             let mut bw = self.bandwidth;
@@ -2439,6 +2734,7 @@ impl App {
                      MS/s; a Mini 6) decodes them from its own stream.",
                 );
             self.set_bandwidth(bw);
+            }
 
             if self.kind.live() {
                 ui.label("country");
@@ -2452,7 +2748,7 @@ impl App {
                         }
                     })
                     .response
-                    .on_hover_text("The channel plan: Europe E5–E12 + C21–C69, UK C21–C48, Australia 6–12 + C28–C51");
+                    .on_hover_text("The channel plan: Europe E5–E12 + C21–C69, UK C21–C48, Australia 6–12 + C28–C51; Cable is a cable network's 8 MHz raster from 114 to 858 MHz (S21–S41, C21–C69) and receives DVB-C");
                 if pick != cur {
                     self.set_country(pick);
                 }
@@ -2869,6 +3165,7 @@ impl eframe::App for App {
         }
         self.take_rows();
         self.sync_bandwidth();
+        self.sync_cable();
         self.sync_sounder();
         self.sync_decoder();
         self.sync_scopes();
@@ -2954,7 +3251,8 @@ impl eframe::App for App {
                     .resizable(false)
                     .show(ui, |ui| {
                         ui.set_min_height(SCOPES_PANEL_H);
-                        self.scope.show(ui, &self.dec);
+                        let cable = self.dvbc.as_deref().filter(|_| self.cable());
+                        self.scope.show(ui, &self.dec, cable);
                     });
             }
             Bottom::Heat => {
